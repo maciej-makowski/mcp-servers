@@ -437,11 +437,11 @@ def test_cadence_task_gated_by_mode(clean_state, tmp_path):
 
 
 def test_cadence_rearms_after_a_session_teardown(clean_state, tmp_path, monkeypatch):
-    """Regression for the Nov 21 stall: the FastMCP lifespan is entered once
-    per MCP client SESSION, not once per process, and the old lifespan stopped
-    the loop on the way out. The engine object survived the stopped task, so
-    the next session's start returned None and nothing ever synced again —
-    one "cadence started" line, one backfill run, then seven silent days.
+    """The re-arm contract at the sync module level: whatever stopped the loop,
+    a later start brings it back and the new loop actually runs. The lifespan
+    that drives it in production is covered by
+    test_session_lifespan_never_stops_the_loop and
+    test_app_lifespan_starts_sync_without_a_session.
     """
     store = make_store(tmp_path, anchor=DAY)
     monkeypatch.setattr(sync, "SyncEngine",
@@ -510,8 +510,8 @@ def test_cadence_task_bound_to_a_closed_loop_is_replaced(clean_state, tmp_path,
             task = loop.run_until_complete(_start())
         finally:
             loop.close()  # never cancelled, never finished: a dead owner
-        # a task we deliberately abandon on a closed loop: silence asyncio's
-        # "Task was destroyed but it is pending" noise for this one case
+        # a task abandoned on a closed loop (the abnormal state under test):
+        # asyncio would log "Task was destroyed but it is pending" for it
         task._log_destroy_pending = False
         return task
 
@@ -574,6 +574,38 @@ def test_session_lifespan_never_stops_the_loop(clean_state, tmp_path, monkeypatc
         first.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await first
+
+    asyncio.run(scenario())
+    sync.reset_for_tests()
+    readpath.reset_for_tests(None, "off")
+
+
+def test_app_lifespan_starts_sync_without_a_session(clean_state, tmp_path,
+                                                    monkeypatch):
+    """The deploy backfill must not wait for a client: the cadence starts at
+    ASGI startup, and only a process-level teardown stops it."""
+    import server
+
+    store = make_store(tmp_path, anchor=DAY)
+    monkeypatch.setenv("MCP_BEARER", "x")
+    monkeypatch.setenv("MCP_PORT", "8017")
+    monkeypatch.setenv("GARMIN_STORE_DIR", str(store.root))
+    monkeypatch.setenv("GARMIN_STORE_MODE", "live_only")
+    monkeypatch.setattr(sync, "SyncEngine",
+                        lambda st: engine(st, FakeClient(), max_calls=1))
+    app = server._http_app().app  # the inner Starlette app (auth is separate)
+
+    async def scenario():
+        readpath.reset_for_tests()
+        assert sync._TASK is None
+        async with app.router.lifespan_context(app):
+            task = sync._TASK
+            assert task is not None and not task.done()  # no session needed
+        sync.request_stop()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     asyncio.run(scenario())
     sync.reset_for_tests()

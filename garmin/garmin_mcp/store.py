@@ -31,6 +31,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -212,12 +213,33 @@ class Store:
                 os.fsync(fh.fileno())
             os.replace(tmp, path)  # atomic on POSIX: readers see old or new
             self._fsync_dir(path.parent)
+            self._reap_stale_temps(path)
         except OSError as exc:
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
             raise StoreError(f"store write failed for {path}: {exc}") from exc
+
+    @staticmethod
+    def _reap_stale_temps(path: Path) -> None:
+        """Drop leftovers from a killed writer.
+
+        Temp names are unique per pid and thread, so unlike the old fixed
+        name the next write does not reclaim them; a SIGKILL mid-write would
+        otherwise leave one behind forever. Only temps an hour old go, so a
+        live writer's file is never touched.
+        """
+        cutoff = time.time() - 3600
+        try:
+            for leftover in path.parent.glob(f"{path.name}.*.tmp"):
+                try:
+                    if leftover.stat().st_mtime < cutoff:
+                        leftover.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     @staticmethod
     def _fsync_dir(path: Path) -> None:

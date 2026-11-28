@@ -76,17 +76,18 @@ def init_from_env(environ: dict[str, str] | None = None) -> None:
     with _LOCK:
         if _INITIALISED:
             return
-        _INITIALISED = True
         _DEGRADED = None
         if not root or mode == MODE_OFF:
             _STORE = None
             _MODE = MODE_OFF
+            _INITIALISED = True
             return
         if mode not in (MODE_LIVE_ONLY, MODE_READ_THROUGH):
             if mode:
                 log.warning("invalid %s=%r; treating as off", STORE_MODE_ENV, mode)
             _STORE = None
             _MODE = MODE_OFF
+            _INITIALISED = True
             return
         store = Store(root)
         try:
@@ -96,9 +97,10 @@ def init_from_env(environ: dict[str, str] | None = None) -> None:
             _STORE = None
             _MODE = MODE_OFF
             _DEGRADED = str(exc)
+            _INITIALISED = True
             return
-        _STORE = store
-        _MODE = mode
+        resolved_mode = mode
+        degraded = None
         if mode == MODE_READ_THROUGH:
             try:
                 check_read_through_ready(store)
@@ -106,8 +108,14 @@ def init_from_env(environ: dict[str, str] | None = None) -> None:
                 # §5.1: read_through rejected at startup unless init checks
                 # pass — the store is mounted for the sync, reads stay live.
                 log.error("read_through rejected (%s); serving live_only", exc)
-                _MODE = MODE_LIVE_ONLY
-                _DEGRADED = f"init checks failed: {exc}"
+                resolved_mode = MODE_LIVE_ONLY
+                degraded = f"init checks failed: {exc}"
+        # publish only once the store is known good: a half-set module state
+        # would leave read_through() true over an unverified store
+        _STORE = store
+        _MODE = resolved_mode
+        _DEGRADED = degraded
+        _INITIALISED = True
 
 
 def reset_for_tests(store: Store | None = None, mode: str | None = None) -> None:
@@ -611,7 +619,9 @@ def status_block(now: dt.datetime | None = None) -> dict[str, Any] | None:
     if s is None:
         if current_mode == MODE_OFF and not _DEGRADED:
             return None
-        return {"enabled": False, "mode": MODE_OFF}
+        reasons = [_DEGRADED or "store not configured"]
+        return {"enabled": False, "mode": MODE_OFF,
+                "degraded": "; ".join(reasons), "degraded_reasons": reasons}
     block: dict[str, Any] = {"enabled": True, "mode": current_mode}
     try:
         activities, zips = s.counts()
@@ -658,6 +668,12 @@ def status_block(now: dt.datetime | None = None) -> dict[str, Any] | None:
         # §5.3: when index.db itself is unreadable, render degraded with no
         # counts; reads fall back live per §5.2.
         block["degraded"] = "index unreadable"
+        block["degraded_reasons"] = [f"index unreadable: {exc}"]
+        block["last_error"] = str(exc)
+    except (TypeError, AttributeError, ValueError) as exc:
+        # a malformed state file must degrade the block, never fail the tool
+        block["degraded"] = f"store block unreadable: {exc}"
+        block["degraded_reasons"] = [f"store block unreadable: {exc}"]
         block["last_error"] = str(exc)
     block["off_host"] = _off_host(s, now)
     return block
@@ -689,8 +705,11 @@ def _cadence_liveness(sync_mod, state: dict[str, Any],
     heartbeat = cadence.get("heartbeat") or (state.get("heartbeat") or {})
     tick = parse_ts(heartbeat.get("tick_at"))
     age = cadence.get("heartbeat_age_s")
-    if age is None and tick is not None:
-        current = now or dt.datetime.now(dt.timezone.utc)
+    if tick is not None and now is not None:
+        # an injected clock must govern the whole block, not just off_host
+        age = max(0, int((now - tick).total_seconds()))
+    elif age is None and tick is not None:
+        current = dt.datetime.now(dt.timezone.utc)
         age = max(0, int((current - tick).total_seconds()))
     cadence["heartbeat"] = heartbeat or None
     cadence["heartbeat_age_s"] = age
@@ -716,25 +735,39 @@ def _backfill_liveness(backfill_state: dict[str, Any], run_state: dict[str, Any]
                        now: dt.datetime | None, stale_seconds: int) -> dict[str, Any]:
     """Is the backfill actually moving?
 
-    Three different facts decide it, and the old status conflated them:
-    the loop being alive (heartbeat), a fire being in flight right now, and
-    a run having completed at all. A store frozen for a week with
-    ``backfill.state: running`` reads unhealthy here, which is the point.
+    Three different facts decide it, and the old status conflated them: the
+    loop being alive (heartbeat), a fire being in flight right now, and real
+    progress (a unit that landed). Progress drives the verdict, so a run that
+    holds the lock while its thread is wedged still reads stale once
+    ``last_unit_at`` stops moving.
     """
     progress_at = backfill_state.get("last_unit_at")
-    runs = run_state.get("runs") or {}
-    last_run_at = ((runs.get("last_run") or {}).get("ended_at")
-                   or (runs.get("last_nightly") or {}).get("started_at"))
+    runs = run_state.get("runs") if isinstance(run_state.get("runs"), dict) else {}
+    last_run = runs.get("last_run") if isinstance(runs.get("last_run"), dict) else {}
+    last_nightly = (runs.get("last_nightly")
+                    if isinstance(runs.get("last_nightly"), dict) else {})
+    last_run_at = last_run.get("ended_at") or last_nightly.get("started_at")
     progress_age = _age_seconds(progress_at, now)
+    run_age = _age_seconds(last_run_at, now)
+    window = max(stale_seconds, NIGHTLY_STALE_SECONDS)
     if _cadence_stale(cadence, stale_seconds):
         stale, reason = True, "sync loop is not running"
     elif in_flight:
-        stale, reason = False, None
+        # a run that keeps its thread busy touches progress every unit/page,
+        # so a silent hour while holding the lock means it is wedged
+        stale = progress_age is None or progress_age > stale_seconds
+        reason = (f"backfill stopped advancing since {progress_at}"
+                  if stale else None)
     else:
-        run_age = _age_seconds(last_run_at, now)
-        stale = (run_age is None
-                 or run_age > max(stale_seconds, NIGHTLY_STALE_SECONDS))
-        reason = f"no sync run since {last_run_at}" if stale else None
+        fresh = ((progress_age is not None and progress_age <= window)
+                 or (run_age is not None and run_age <= window))
+        stale = not fresh
+        if not stale:
+            reason = None
+        elif last_run_at is None and progress_at is None:
+            reason = "no sync activity recorded yet"
+        else:
+            reason = f"no sync advance since {progress_at or last_run_at}"
     return {
         "in_flight": in_flight,
         "last_progress_at": progress_at,
@@ -761,8 +794,10 @@ def _degraded_reasons(engine, cadence: dict[str, Any],
             reasons.append(f"sync heartbeat stale since {heartbeat['tick_at']}")
         else:
             reasons.append("sync heartbeat never written")
-    if liveness.get("stale") and liveness.get("stale_reason") not in reasons:
-        reasons.append(f"backfill stale: {liveness['stale_reason']}")
+    if liveness.get("stale") and liveness.get("stale_reason"):
+        stale_reason = f"backfill stale: {liveness['stale_reason']}"
+        if stale_reason not in reasons:
+            reasons.append(stale_reason)
     return reasons
 
 

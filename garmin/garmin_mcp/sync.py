@@ -434,6 +434,7 @@ class SyncEngine:
                     self.store.activity_dir(activity_id) / "file.zip", blob)
             self.store.set_activity_marker(activity_id, "zip_fetched_at", now,
                                            zip_sha256=digest, zip_size=len(blob))
+        self._touch_progress()
         self.save_state()
 
     @staticmethod
@@ -523,7 +524,16 @@ class SyncEngine:
     def run_backfill(self) -> None:
         """One backfill pass under the shared run budget (resumable, §4.2/§4.5)."""
         with self._guarded_run("backfill"):
-            self._backfill_body()
+            try:
+                self._backfill_body()
+            finally:
+                # a completed pass is a run: record it so liveness does not
+                # depend on the nightly/sweep kinds having fired yet
+                self._state["runs"]["last_run"] = {
+                    "kind": "backfill", "ended_at": utc_now_iso(),
+                    "calls": self._calls_used,
+                }
+                self.save_state()
 
     def _backfill_body(self) -> None:
         try:
@@ -616,6 +626,7 @@ class SyncEngine:
                     return
                 offset += len(records)
                 backfill["activity_offset"] = offset
+                self._touch_progress()
                 self.save_state()
         except CircuitOpen:
             self.save_state()
@@ -1370,6 +1381,11 @@ async def _cadence_loop(engine_ref: SyncEngine) -> None:
     try:
         await loop.run_in_executor(
             None, _guarded_thread(engine_ref.run_deploy_backfill))
+    except asyncio.CancelledError:
+        # the first and longest fire: a cancel here must stop the run too
+        _STOP.set()
+        engine_ref.stop.set()
+        raise
     except Exception:  # noqa: BLE001 — startup backfill must never kill the task
         log.exception("deploy backfill crashed (isolated)")
     last_nightly_date: str | None = None
