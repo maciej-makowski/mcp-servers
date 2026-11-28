@@ -59,12 +59,15 @@ jobs:
       # run the checker end to end against a stub relay
       - name: shell syntax
         run: |
-          bash -n deploy/garmin-archive-check.sh
-          bash -n deploy/garmin-archive-backup.sh
+          for f in deploy/garmin-archive-*.sh deploy/garmin-notify-drain.sh deploy/test_garmin_archive_*.sh; do
+            bash -n "$f"
+          done
       - name: shellcheck
-        run: shellcheck -S warning deploy/garmin-archive-check.sh deploy/garmin-archive-backup.sh deploy/test_garmin_archive_check.sh
+        run: shellcheck -S warning deploy/garmin-archive-*.sh deploy/garmin-notify-drain.sh deploy/test_garmin_archive_*.sh
       - name: checker end-to-end (stub relay)
         run: bash deploy/test_garmin_archive_check.sh
+      - name: alert hook and drain
+        run: bash deploy/test_garmin_archive_notify.sh
 
   changes:
     runs-on: ubuntu-latest
