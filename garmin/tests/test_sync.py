@@ -2,8 +2,10 @@
 sweep, arrival-safe paging, gap backfill, hourly tier gate, weekly verify,
 and the §7.5 acceptance test: a crashing sync task must leave the seven
 tools serving live."""
+import asyncio
 import contextlib
 import datetime as dt
+import json
 import time
 
 import pytest
@@ -432,3 +434,85 @@ def test_cadence_task_gated_by_mode(clean_state, tmp_path):
 
     asyncio.run(scenario())
     sync.reset_for_tests()
+
+
+def test_cadence_rearms_after_a_session_teardown(clean_state, tmp_path, monkeypatch):
+    """Regression for the Nov 21 stall: the FastMCP lifespan is entered once
+    per MCP client SESSION, not once per process, and the old lifespan stopped
+    the loop on the way out. The engine object survived the stopped task, so
+    the next session's start returned None and nothing ever synced again —
+    one "cadence started" line, one backfill run, then seven silent days.
+    """
+    store = make_store(tmp_path, anchor=DAY)
+    monkeypatch.setattr(sync, "SyncEngine",
+                        lambda st: engine(st, FakeClient(), max_calls=2))
+
+    async def scenario():
+        readpath.reset_for_tests(store, "live_only")
+        first = sync.start_cadence_task()
+        assert first is not None
+        # a second session while the loop runs reuses it, never doubles it
+        assert sync.start_cadence_task() is first
+
+        # session teardown, exactly what the old lifespan did in its finally
+        sync.request_stop()
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        assert first.done()
+        assert sync.engine() is not None  # the engine outlives the session
+
+        # the next session must bring the loop back
+        second = sync.start_cadence_task()
+        assert second is not None and second is not first and not second.done()
+        status = sync.cadence_status()
+        assert status["task_alive"] is True and status["stop_requested"] is False
+
+        # ...and the published status must read healthy, not merely "running"
+        block = readpath.status_block()
+        assert block["cadence"]["task_alive"] is True
+        assert block["backfill"]["stale"] is False
+        assert "sync" not in (block["degraded"] or "")
+
+        sync.request_stop()
+        second.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await second
+
+        # engine present, loop stopped: still unhealthy, and clearly so
+        stopped = readpath.status_block()
+        assert stopped["cadence"]["engine_present"] is True
+        assert stopped["cadence"]["task_alive"] is False
+        assert "sync cadence task not running" in stopped["degraded"]
+
+    asyncio.run(scenario())
+    sync.reset_for_tests()
+    readpath.reset_for_tests(None, "off")
+
+
+def test_stop_is_logged_as_a_stop_not_a_spent_budget(tmp_path, clean_state):
+    """A shutdown abort must not be recorded as "run budget spent": the
+    indistinguishable pair is what made the Nov 21 stall unreadable."""
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, fake)
+    eng.stop.set()
+    eng.run_backfill()
+    details = [row[1] for row in store._query(
+        "SELECT kind, detail FROM sync_log ORDER BY ts")]
+    assert any("stop requested" in detail for detail in details)
+    assert not any("budget spent" in detail for detail in details)
+
+
+def test_heartbeat_is_written_and_persisted(tmp_path, clean_state):
+    """Liveness must survive the process: the heartbeat lands in
+    sync-state.json so a frozen file reads as unhealthy from outside."""
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, fake, max_calls=2)
+    assert eng.state["heartbeat"]["tick_at"] is None
+    eng.run_backfill()
+    heartbeat = eng.state["heartbeat"]
+    assert heartbeat["phase"] == "idle" and heartbeat["tick_at"] is not None
+    on_disk = json.loads((store.root / "state" / "sync-state.json").read_text())
+    assert on_disk["heartbeat"]["tick_at"] == heartbeat["tick_at"]

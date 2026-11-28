@@ -455,11 +455,40 @@ def test_api_status_store_block(tmp_path, clean_tools, fake, monkeypatch):
     assert block["coverage"]["steps"]["holes"] == 1  # the [11-12..12-09] grid chunk is not stored
     assert block["coverage"]["steps"]["range"] == ["2026-10-15", "2026-11-11"]
     assert "steps" in block["last_sync"]
-    assert block["backfill"] == {"state": "unknown", "progress": "0 of 5 stages"}
+    assert block["backfill"]["state"] == "unknown"
+    assert block["backfill"]["progress"] == "0 of 5 stages"
+    # no engine in this process: the sync is not running, and the status must say so
+    assert block["backfill"]["stale"] is True
+    assert block["cadence"]["engine_present"] is False
+    assert block["cadence"]["task_alive"] is False
     assert block["circuits"] == {}
-    assert block["degraded"] is None
+    assert "sync engine absent" in block["degraded"]
     assert block["off_host"]["healthy"] is False  # no backup-status yet
     assert "missing" in block["off_host"]["reason"]
+
+
+def test_api_status_flags_a_frozen_backfill_as_stale(tmp_path, clean_tools, fake):
+    """A frozen heartbeat must read as unhealthy, not as "running": the state
+    that hid the Nov 21 stall (backfill "running", 1 of 5 stages, nothing
+    written for a week) rendered exactly like a healthy mid-run."""
+    store = make_store(tmp_path, anchor=STEP_START)
+    state_dir = store.root / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    frozen = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7))
+    (state_dir / "sync-state.json").write_text(json.dumps({
+        "backfill": {"state": "running", "stages_complete": [1]},
+        "runs": {"last_nightly": {"date": "2026-11-16"}},
+        "heartbeat": {"tick_at": frozen.isoformat(timespec="seconds"),
+                      "phase": "running", "run": "backfill", "pid": 1},
+        "last_error": {"detail": "sync backfill crashed", "ts": frozen.isoformat()},
+    }))
+    readpath.reset_for_tests(store, "live_only")
+    block = readpath.status_block()
+    assert block["backfill"]["state"] == "running"      # what the file claims
+    assert block["backfill"]["stale"] is True           # what is actually true
+    assert block["backfill"]["last_progress_at"] == frozen.isoformat(timespec="seconds")
+    assert "stale since" in block["degraded"]
+    assert "sync engine absent" in block["degraded"]
 
 
 def test_api_status_off_host_stale_alarm(tmp_path, clean_tools, fake):

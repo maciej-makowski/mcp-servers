@@ -18,7 +18,6 @@ FastMCP lifespan task) and the read path may serve through the store. Mode
 off (the default) changes nothing: no sync task, live reads only.
 Audit log: $MCP_LOGS_DIR/garmin/ (args redacted, outputs captured).
 """
-import asyncio
 import contextlib
 import json
 import logging
@@ -36,26 +35,44 @@ log = logging.getLogger("mcp.garmin")
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
-    """Start/stop the archive sync cadence task (§4.1). A store/sync startup
-    failure must never keep the tools from serving: everything here is
-    guarded, and an unconfigured store simply means no task."""
-    task = None
+    """Start the archive sync cadence (§4.1). A store/sync startup failure
+    must never keep the tools from serving.
+
+    This lifespan is entered once per MCP client SESSION, not once per
+    process (the streamable-http transport starts a server instance per
+    session), so it only ensures the loop is running: ``start_cadence_task``
+    is idempotent and re-arms a stopped loop, and a session ending never
+    stops sync. The stop is wired to ASGI shutdown in ``_http_app``.
+    """
     try:
         readpath.init_from_env()
-        task = sync.start_cadence_task()
+        sync.start_cadence_task()
     except Exception:  # noqa: BLE001 — server must serve regardless
         log.exception("archive store/sync startup failed (tools serve live)")
-    try:
-        yield
-    finally:
-        sync.request_stop()
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+    yield
 
 
 mcp = FastMCP("garmin", lifespan=_lifespan)
+
+
+def _http_app():
+    """The streamable-http ASGI app, bearer-gated, with the sync stop wired
+    to app shutdown rather than to a client session."""
+    from mcp_auth import require_bearer
+
+    app = mcp.streamable_http_app()
+    session_lifespan = app.router.lifespan_context
+
+    @contextlib.asynccontextmanager
+    async def _app_lifespan(scope_app):
+        try:
+            async with session_lifespan(scope_app) as state:
+                yield state
+        finally:
+            sync.request_stop()
+
+    app.router.lifespan_context = _app_lifespan
+    return require_bearer("MCP_BEARER")(app)
 
 
 @mcp.tool()
@@ -140,9 +157,8 @@ if __name__ == "__main__":
         mcp.run(transport="stdio")
     else:
         _, host, port = mode
-        from mcp_auth import require_bearer
 
         import uvicorn
 
-        app = require_bearer("MCP_BEARER")(mcp.streamable_http_app())
+        app = _http_app()
         uvicorn.run(app, host=host, port=port)

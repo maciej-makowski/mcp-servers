@@ -48,6 +48,7 @@ STORE_MODE_ENV = "GARMIN_STORE_MODE"
 TTL_SECONDS = 600                # the existing TTL-cache window (§3.5)
 PUBLISH_LAG_SECONDS = 6 * 3600   # secondhand constant, pending phase-5 (§5.2)
 STATUS_STALE_HOURS = 30          # off_host staleness alarm window (§5.3/§6.1)
+HEARTBEAT_STALE_SECONDS = 3600   # sync liveness window (§4.1 liveness)
 
 MODE_OFF = "off"
 MODE_LIVE_ONLY = "live_only"
@@ -620,15 +621,22 @@ def status_block(now: dt.datetime | None = None) -> dict[str, Any] | None:
         from garmin_mcp import sync as sync_mod
 
         engine = sync_mod.engine()
+        state = _sync_state(s)
         if engine is not None:
             block["backfill"] = engine.backfill_progress()
             block["circuits"] = engine.open_circuits()
         else:
-            state = _sync_state(s)
             block["backfill"] = _backfill_from_state(state)
             block["circuits"] = _circuits_from_state(state)
-        block["degraded"] = _DEGRADED
-        block["last_error"] = (_sync_state(s).get("last_error")
+        cadence = _cadence_liveness(sync_mod, state)
+        block["cadence"] = cadence
+        block["backfill"].update({
+            "last_progress_at": (cadence.get("heartbeat") or {}).get("tick_at"),
+            "heartbeat_age_s": cadence["heartbeat_age_s"],
+            "stale": _cadence_stale(cadence),
+        })
+        block["degraded"] = _degraded_reasons(engine, cadence)
+        block["last_error"] = (state.get("last_error")
                                if engine is None else engine.state.get("last_error"))
     except StoreError as exc:
         # §5.3: when index.db itself is unreadable, render degraded with no
@@ -651,7 +659,51 @@ def _sync_state(s: Store) -> dict[str, Any]:
         return {}
 
 
-def _backfill_from_state(state: dict[str, Any]) -> dict[str, str]:
+def _cadence_liveness(sync_mod, state: dict[str, Any]) -> dict[str, Any]:
+    """The in-process cadence status, with the on-disk heartbeat folded in.
+
+    api_status is answered by the process that owns the engine, so
+    engine_present / task_alive are direct facts about the loop; the
+    heartbeat gives the same verdict from the outside (a human or a script
+    reading sync-state.json). Either alone used to render a dead loop
+    exactly like an idle one.
+    """
+    cadence = dict(sync_mod.cadence_status())
+    heartbeat = cadence.get("heartbeat") or (state.get("heartbeat") or {})
+    tick = parse_ts(heartbeat.get("tick_at"))
+    age = cadence.get("heartbeat_age_s")
+    if age is None and tick is not None:
+        age = max(0, int((dt.datetime.now(dt.timezone.utc) - tick).total_seconds()))
+    cadence["heartbeat"] = heartbeat or None
+    cadence["heartbeat_age_s"] = age
+    return cadence
+
+
+def _cadence_stale(cadence: dict[str, Any]) -> bool:
+    """A frozen or never-written heartbeat is not evidence of health."""
+    age = cadence.get("heartbeat_age_s")
+    return age is None or age > HEARTBEAT_STALE_SECONDS
+
+
+def _degraded_reasons(engine, cadence: dict[str, Any]) -> str | None:
+    """§5.1/§4.1: every reason the store block cannot be trusted, combined."""
+    reasons: list[str] = []
+    if _DEGRADED:
+        reasons.append(_DEGRADED)
+    if engine is None:
+        reasons.append("sync engine absent in this process (cadence never started)")
+    elif not cadence.get("task_alive"):
+        reasons.append("sync cadence task not running (sync is stopped)")
+    if _cadence_stale(cadence):
+        heartbeat = cadence.get("heartbeat") or {}
+        if heartbeat.get("tick_at"):
+            reasons.append(f"sync heartbeat stale since {heartbeat['tick_at']}")
+        else:
+            reasons.append("sync heartbeat never written")
+    return "; ".join(reasons) or None
+
+
+def _backfill_from_state(state: dict[str, Any]) -> dict[str, Any]:
     backfill = state.get("backfill") or {}
     stages = len(backfill.get("stages_complete", []) or [])
     return {"state": str(backfill.get("state", "unknown")),
