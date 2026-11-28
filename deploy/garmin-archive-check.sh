@@ -22,6 +22,7 @@
 # Deploy (root):
 #   install -o root -g root -m 0700 garmin-archive-check.sh /usr/local/sbin/
 #   install -o root -g root -m 0700 garmin-mcp-relay.py /usr/local/sbin/
+#   install -o root -g root -m 0700 garmin-drive-listing.py /usr/local/sbin/
 #   /etc/cron.d/garmin-archive-check:  43 9 * * * root /usr/local/sbin/garmin-archive-check.sh >> /var/log/garmin-archive-check.log 2>&1
 set -u
 # Full PATH export (inherited errata lesson; see garmin-archive-backup.sh).
@@ -32,6 +33,7 @@ STORE_DIR=/home/mcp/garmin-store
 LOG=/var/log/garmin-archive.log
 STATUS_FILE="$STORE_DIR/state/backup-status.json"
 RELAY_PY=/usr/local/sbin/garmin-mcp-relay.py
+DRIVE_HELPER=/usr/local/sbin/garmin-drive-listing.py
 NOTIFY_HOOK=/etc/garmin-archive/notify.sh
 TODAY=$(date +%F)
 YESTERDAY=$(date -d yesterday +%F 2>/dev/null || date -v-1d +%F)
@@ -41,10 +43,9 @@ log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 log "=== garmin-archive-check start $TODAY"
 
 # Assertion 1: today's sentinel in the pipeline log.
-SENTINEL_OK=0
 # The rotated sibling (.log.1) is grepped too: a rotation landing between the
-# nightly write and this check must not blind the sentinel assertion (a
-# recently-booted box rotates its daily log late, mid-morning).
+# nightly write and this check must not blind the sentinel assertion.
+SENTINEL_OK=0
 if [ -r "$LOG" ] && grep -q "UPLOADED garmin-archive-$TODAY" "$LOG"; then
   SENTINEL_OK=1
 elif [ -r "$LOG.1" ] && grep -q "UPLOADED garmin-archive-$TODAY" "$LOG.1"; then
@@ -56,61 +57,75 @@ fi
 MCP_RELAY_BEARER="$(grep -E '^MCP_BEARER=' /home/mcp/env/proton.env 2>/dev/null | tail -1 | cut -d= -f2-)"
 export MCP_RELAY_BEARER
 DRIVE_JSON=""
+LIST_ERR=""
 NEWEST_ITEM=""
 NEWEST_DATE=""
+OLDEST_DATE=""
+LIST_COUNT=""
 NEWEST_OK=0
-if LIST_OUT="$(python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups"}}' 2>/tmp/garmin-drive-list.$$.err)" \
-   && printf '%s\n' "$LIST_OUT" > /tmp/garmin-drive-list.$$.json; then
-  DRIVE_JSON=/tmp/garmin-drive-list.$$.json
+LIST_TMP="$(mktemp /tmp/garmin-drive-list.XXXXXX)" || LIST_TMP=""
+LIST_ERR_TMP="$(mktemp /tmp/garmin-drive-list-err.XXXXXX)" || LIST_ERR_TMP=""
+PARSE_ERR_TMP="$(mktemp /tmp/garmin-drive-parse-err.XXXXXX)" || PARSE_ERR_TMP=""
+# limit 0 asks for the WHOLE folder: a default page could miss the newest
+# stamp (a false "newest stamp none") or hide the oldest stamps from the
+# retention assertion.
+if [ -n "$LIST_TMP" ] && [ -n "$LIST_ERR_TMP" ] && [ -n "$PARSE_ERR_TMP" ] \
+   && LIST_OUT="$(python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups","limit":0}}' 2>"$LIST_ERR_TMP")" \
+   && printf '%s\n' "$LIST_OUT" > "$LIST_TMP"; then
+  DRIVE_JSON="$LIST_TMP"
 else
+  LIST_ERR_DETAIL="$(tr '\n' ' ' < "$LIST_ERR_TMP" 2>/dev/null | cut -c1-200 | sed 's/[[:space:]]*$//')"
+  if [ -n "$LIST_ERR_DETAIL" ]; then
+    LIST_ERR="relay list failed: $LIST_ERR_DETAIL"
+  else
+    LIST_ERR="relay list failed (no diagnostics)"
+  fi
   log "WARN: proton relay drive list failed (transport, auth, or folder problem)"
-  DRIVE_JSON=/tmp/garmin-drive-list.$$.err
 fi
-# The newest item is read from the list; name format garmin-archive-<date>.age.
-# The same pass emits the oldest retained stamp date for the Rev 9 retention
-# assertion (no garmin-archive-*.age older than 14 d).
-eval "$(python3 - "$DRIVE_JSON" <<'PY' 2>/dev/null || echo "NEWEST_ITEM=; NEWEST_DATE=; OLDEST_DATE="
-import json, re, sys
-try:
-    data = json.load(open(sys.argv[1]))
-except Exception:
-    print("NEWEST_ITEM=''; NEWEST_DATE=''; OLDEST_DATE=''"); raise SystemExit
-items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
-if not items and isinstance(data, dict):
-    # the relay prints structuredContent, which nests the payload under
-    # "data" (the #64 relay shape; a top-level-only read parsed nothing)
-    inner = data.get("data")
-    if isinstance(inner, dict):
-        items = inner.get("items") or inner.get("results") or []
-best = ""
-best_date = ""
-oldest = ""
-for item in items:
-    if not isinstance(item, dict):
-        continue
-    name = str(item.get("name") or item.get("path") or "")
-    match = re.fullmatch(r"garmin-archive-(\d{4}-\d{2}-\d{2})\.age", name)
-    if not match:
-        continue
-    day = match.group(1)
-    if day > best_date:
-        best_date = day
-        best = name
-    if not oldest or day < oldest:
-        oldest = day
-print(f"NEWEST_ITEM={best!r}; NEWEST_DATE={best_date!r}; OLDEST_DATE={oldest!r}")
-PY
-)"
-rm -f /tmp/garmin-drive-list.$$.json /tmp/garmin-drive-list.$$.err
+# The newest item is read from the list by garmin-drive-listing.py; name
+# format garmin-archive-<date>.age. The same pass emits the oldest retained
+# stamp date for the Rev 9 retention assertion (no garmin-archive-*.age older
+# than 14 d). The helper unwraps the proton_drive envelope — the items live
+# under "data" ({"success": ..., "data": {"items": [...]}}), and a top-level
+# reader sees an empty folder forever: live 2026-11-28 the day's upload sat in
+# /garmin-backups and this checker still reported "newest Drive item not under
+# 48 h (". Every unusable answer — transport, auth, error envelope, truncated
+# page, unparseable body — lands in LIST_ERR instead of passing as an empty
+# folder.
+if [ -z "$LIST_ERR" ]; then
+  if HELPER_OUT="$(python3 "$DRIVE_HELPER" newest "$DRIVE_JSON" 2>"$PARSE_ERR_TMP")"; then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        NEWEST_ITEM) NEWEST_ITEM="$value" ;;
+        NEWEST_DATE) NEWEST_DATE="$value" ;;
+        OLDEST_DATE) OLDEST_DATE="$value" ;;
+        LIST_COUNT) LIST_COUNT="$value" ;;
+      esac
+    done <<< "$HELPER_OUT"
+  else
+    LIST_ERR="$(tr '\n' ' ' < "$PARSE_ERR_TMP" 2>/dev/null | cut -c1-300 | sed 's/[[:space:]]*$//')"
+    [ -n "$LIST_ERR" ] || LIST_ERR="listing helper failed"
+    log "WARN: drive listing unusable: $LIST_ERR"
+  fi
+fi
+[ -n "$LIST_TMP" ] && rm -f "$LIST_TMP"
+[ -n "$LIST_ERR_TMP" ] && rm -f "$LIST_ERR_TMP"
+[ -n "$PARSE_ERR_TMP" ] && rm -f "$PARSE_ERR_TMP"
 if [ -n "$NEWEST_DATE" ] && { [ "$NEWEST_DATE" = "$TODAY" ] || [ "$NEWEST_DATE" = "$YESTERDAY" ]; }; then
   NEWEST_OK=1
 fi
 # Rev 9 retention assertion: no garmin-archive-*.age older than 14 d (the
-# prune's own promise; a dead prune otherwise drifts invisibly).
+# prune's own promise; a dead prune otherwise drifts invisibly). Tri-state:
+# 1 pass, 0 fail, unknown when the listing failed, in which case the reason
+# says so instead of silently passing an assertion nobody could evaluate.
 CUTOFF=$(date -d "14 days ago" +%F 2>/dev/null || date -v-14d +%F)
-RETENTION_OK=0
-if [ -z "$OLDEST_DATE" ] || [ "$OLDEST_DATE" \> "$CUTOFF" ] || [ "$OLDEST_DATE" = "$CUTOFF" ]; then
+RETENTION_OK=unknown
+if [ -n "$LIST_ERR" ]; then
+  RETENTION_OK=unknown
+elif [ -z "$OLDEST_DATE" ] || [ "$OLDEST_DATE" \> "$CUTOFF" ] || [ "$OLDEST_DATE" = "$CUTOFF" ]; then
   RETENTION_OK=1
+else
+  RETENTION_OK=0
 fi
 
 if [ "$SENTINEL_OK" = 1 ] && [ "$NEWEST_OK" = 1 ] && [ "$RETENTION_OK" = 1 ]; then
@@ -120,8 +135,16 @@ else
   HEALTHY=false
   REASON=""
   [ "$SENTINEL_OK" = 1 ] || REASON="today's UPLOADED sentinel missing in $LOG"
-  [ "$NEWEST_OK" = 1 ] || REASON="$REASON${REASON:+; }newest Drive item not under 48 h ($NEWEST_DATE)"
-  [ "$RETENTION_OK" = 1 ] || REASON="$REASON${REASON:+; }oldest retained stamp older than 14 d ($OLDEST_DATE; cutoff $CUTOFF)"
+  [ "$NEWEST_OK" = 1 ] || {
+    if [ -n "$LIST_ERR" ]; then
+      REASON="$REASON${REASON:+; }drive listing failed ($LIST_ERR)"
+    else
+      REASON="$REASON${REASON:+; }newest Drive item not under 48 h (newest stamp ${NEWEST_DATE:-none}; listing had ${LIST_COUNT:-unknown} items)"
+    fi
+  }
+  [ "$RETENTION_OK" = 0 ] && REASON="$REASON${REASON:+; }oldest retained stamp older than 14 d ($OLDEST_DATE; cutoff $CUTOFF)"
+  [ "$RETENTION_OK" = unknown ] && [ -n "$LIST_ERR" ] \
+    && REASON="$REASON${REASON:+; }retention unverified (listing failed)"
 fi
 
 LAST_UPLOAD="$NEWEST_DATE"

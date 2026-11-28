@@ -11,6 +11,7 @@
 # Deploy (root; this repo ships the script, the box gets the cron):
 #   install -o root -g root -m 0700 garmin-archive-backup.sh /usr/local/sbin/
 #   install -o root -g root -m 0700 garmin-mcp-relay.py /usr/local/sbin/
+#   install -o root -g root -m 0700 garmin-drive-listing.py /usr/local/sbin/
 #   /etc/cron.d/garmin-archive:  47 4 * * * root /usr/local/sbin/garmin-archive-backup.sh >> /var/log/garmin-archive.log 2>&1
 # One-time prerequisite: the /garmin-backups Drive folder exists
 # (the script creates it on first run when missing; the matrix doc's lesson).
@@ -25,6 +26,7 @@ STAMP_ROOT=/srv/backups/garmin
 LOG=/var/log/garmin-archive.log
 AGE_RECIPIENT_FILE=/etc/matrix-backup/age-recipient
 RELAY_PY=/usr/local/sbin/garmin-mcp-relay.py
+DRIVE_HELPER=/usr/local/sbin/garmin-drive-listing.py
 KEEP_LOCAL=7
 KEEP_DRIVE_DAYS=14
 DATE=$(date +%F)
@@ -37,9 +39,9 @@ log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 # The script appends to its own log so a MANUAL run lands the UPLOADED
 # sentinel where the checker's grep looks for it. The cron line keeps its
 # `>> $LOG 2>&1` redirect (both append to the same file; idempotent). Without
-# this, a manual run prints the sentinel to the invoking terminal and
+# this, a manual run prints the sentinel to the invoking terminal and it
 # vanishes: the 2026-11-28 09:28 upload was real (Drive stamp verified) yet
-# the 09:30 checker alarmed "sentinel missing" because the log never saw it.
+# the 09:43 checker alarmed "sentinel missing" because the log never saw it.
 exec >>"$LOG" 2>&1
 
 log "=== garmin-archive-backup start $DATE"
@@ -188,38 +190,42 @@ log "UPLOADED garmin-archive-$DATE"
 # trash per batch with confirm=true as the script's standing operator
 # approval (recorded in the design). A failing prune never blocks anything:
 # the checker's retention assertion (Rev 9) alarms on drift.
-PRUNE_REFS="$(python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups"}}' 2>/dev/null | python3 -c '
-import datetime as dt, json, sys
-cutoff = (dt.date.today() - dt.timedelta(days=14)).isoformat()
-try:
-    data = json.loads(sys.stdin.read())
-except ValueError:
-    raise SystemExit
-items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
-if not items and isinstance(data, dict):
-    # the relay prints structuredContent, which nests the payload under
-    # "data" (the #64 relay shape; the same unwrap the checker uses - a
-    # top-level-only read returned [] and the prune silently no-oped)
-    inner = data.get("data")
-    if isinstance(inner, dict):
-        items = inner.get("items") or inner.get("results") or []
-refs = []
-for item in items:
-    if not isinstance(item, dict):
-        continue
-    name = str(item.get("name") or "")
-    if not name.startswith("garmin-archive-") or not name.endswith(".age"):
-        continue
-    day = name[len("garmin-archive-"):-len(".age")]
-    if day < cutoff and item.get("link_id"):
-        refs.append(item["link_id"])
-print(json.dumps(refs))')"
-if [ -n "$PRUNE_REFS" ] && [ "$PRUNE_REFS" != "[]" ]; then
-  TRASH_OUT="$(python3 "$RELAY_PY" \
-    "$(printf '{"action":"trash","params":{"refs":%s},"confirm":true}' "$PRUNE_REFS")" 2>>"$LOG")"
-  log "drive prune: trashed older-than-14d stamps (trash relay rc $?; out: ${TRASH_OUT:0:120})"
+PRUNE_REFS=""
+PRUNE_LISTED=0
+PRUNE_LIST="$(mktemp /tmp/garmin-drive-prune.XXXXXX)" || PRUNE_LIST=""
+# limit 0 asks for the WHOLE folder: a truncated page would hide the oldest
+# stamps from the prune (and, on a very old folder, from the checker).
+if [ -n "$PRUNE_LIST" ] \
+   && python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups","limit":0}}' >"$PRUNE_LIST" 2>>"$LOG" \
+   && PRUNE_REFS="$(python3 "$DRIVE_HELPER" prune-refs "$PRUNE_LIST" --keep-days "$KEEP_DRIVE_DAYS" 2>>"$LOG")"; then
+  PRUNE_LISTED=1
 else
-  log "drive prune: nothing older than 14 d"
+  # A prune that cannot read the listing is not "nothing to prune": the
+  # checker's retention assertion (Rev 9) is what alarms on the drift.
+  log "WARN: drive prune listing failed (retention drift falls to the checker)"
+  PRUNE_REFS=""
+fi
+[ -n "$PRUNE_LIST" ] && rm -f "$PRUNE_LIST"
+if [ "$PRUNE_LISTED" = 1 ]; then
+  if [ -n "$PRUNE_REFS" ] && [ "$PRUNE_REFS" != "[]" ]; then
+    TRASH_OUT="$(python3 "$RELAY_PY" \
+      "$(printf '{"action":"trash","params":{"refs":%s},"confirm":true}' "$PRUNE_REFS")" 2>>"$LOG")"
+    TRASH_RC=$?
+    # The relay returns rc 0 for ANY structuredContent, including a failed
+    # call ({"success": false, "exit_code": 1, "meaning": "not found"}), so
+    # the log line alone would report a prune that never happened.
+    TRASH_TMP="$(mktemp /tmp/garmin-drive-trash.XXXXXX)" || TRASH_TMP=""
+    if [ "$TRASH_RC" -eq 0 ] && [ -n "$TRASH_TMP" ] \
+       && printf '%s\n' "$TRASH_OUT" >"$TRASH_TMP" \
+       && python3 "$DRIVE_HELPER" check "$TRASH_TMP" 2>>"$LOG"; then
+      log "drive prune: trashed older-than-14d stamps (out: ${TRASH_OUT:0:120})"
+    else
+      log "WARN: drive prune trash failed (relay rc $TRASH_RC; the checker retention assertion catches the drift)"
+    fi
+    [ -n "$TRASH_TMP" ] && rm -f "$TRASH_TMP"
+  else
+    log "drive prune: nothing older than 14 d"
+  fi
 fi
 
 log "=== garmin-archive-backup done $DATE"
