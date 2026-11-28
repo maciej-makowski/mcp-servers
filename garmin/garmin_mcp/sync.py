@@ -74,6 +74,7 @@ PROBE_FLOOR_YEARS_BACK = 10
 PROBE_MAX_ATTEMPTS = 3
 ABSENT_RECHECK_DAYS = 7
 HEARTBEAT_TICK_MIN_S = 60          # idle heartbeat write throttle (§4.1 liveness)
+HEARTBEAT_STALE_SECONDS = 60 * 60  # a frozen heartbeat past this is unhealthy
 
 ENV_MAX_CALLS = "GARMIN_SYNC_MAX_CALLS"
 ENV_PACING_S = "GARMIN_SYNC_PACING_S"
@@ -148,6 +149,7 @@ class SyncEngine:
         self.sleep = sleep
         self.stop = stop if stop is not None else threading.Event()
         self.run_lock = threading.Lock()  # one engine run at a time, no parallelism
+        self._state_lock = threading.RLock()  # serialises state writes (two threads)
         self._current_run: str | None = None
         self._calls_used = 0
         self._last_call_start = 0.0
@@ -172,6 +174,7 @@ class SyncEngine:
                 "perday_cursor": {},
                 "point_done": False,
                 "deepest_page_scanned": 0,
+                "last_unit_at": None,
             },
             "watermarks": {},
             "absent_families": {},
@@ -198,15 +201,21 @@ class SyncEngine:
         merged.setdefault("watermarks", {})
         merged.setdefault("absent_families", {})
         merged.setdefault("circuits", {})
-        merged.setdefault("heartbeat", dict(defaults["heartbeat"]))
+        if not isinstance(merged.get("heartbeat"), dict):
+            merged["heartbeat"] = dict(defaults["heartbeat"])
         return merged
 
     def save_state(self) -> None:
-        """temp + rename + fsync after every completed unit (§4.5)."""
+        """temp + rename + fsync after every completed unit (§4.5).
+
+        Serialised: the loop thread and the run thread both write, and the
+        JSON dump must not race a concurrent mutation.
+        """
         path = self.state_path()
-        payload = json.dumps(self._state, ensure_ascii=False, indent=1,
-                             sort_keys=True).encode("utf-8")
-        self.store.write_bytes_atomic(path, payload)
+        with self._state_lock:
+            payload = json.dumps(self._state, ensure_ascii=False, indent=1,
+                                 sort_keys=True).encode("utf-8")
+            self.store.write_bytes_atomic(path, payload)
 
     @property
     def state(self) -> dict[str, Any]:
@@ -228,21 +237,22 @@ class SyncEngine:
         """
         if phase != "running" and self.run_lock.locked():
             return
-        heartbeat = self._state.setdefault("heartbeat",
-                                           {"tick_at": None, "phase": "starting",
-                                            "run": None, "pid": None})
-        now = dt.datetime.now(dt.timezone.utc)
-        previous = parse_ts(heartbeat.get("tick_at"))
-        same_phase = heartbeat.get("phase") == phase and heartbeat.get("run") == run
-        if (not force and same_phase and previous is not None
-                and (now - previous).total_seconds() < HEARTBEAT_TICK_MIN_S):
-            return
-        heartbeat.update({"tick_at": utc_now_iso(), "phase": phase, "run": run,
-                          "pid": os.getpid()})
-        try:
-            self.save_state()
-        except StoreError:
-            log.warning("heartbeat write failed (sync continues)")
+        with self._state_lock:
+            heartbeat = self._state.get("heartbeat") or {}
+            self._state["heartbeat"] = heartbeat
+            now = dt.datetime.now(dt.timezone.utc)
+            previous = parse_ts(heartbeat.get("tick_at"))
+            same_phase = (heartbeat.get("phase") == phase
+                          and heartbeat.get("run") == run)
+            if (not force and same_phase and previous is not None
+                    and (now - previous).total_seconds() < HEARTBEAT_TICK_MIN_S):
+                return
+            heartbeat.update({"tick_at": utc_now_iso(), "phase": phase,
+                              "run": run, "pid": os.getpid()})
+            try:
+                self.save_state()
+            except StoreError:
+                log.warning("heartbeat write failed (sync continues)")
 
     # --------------------------------------------------------------- circuits
 
@@ -443,10 +453,18 @@ class SyncEngine:
             "chunk_end": chunk_end.isoformat(),
             "fetched_at": utc_now_iso(),
         }
+        self._touch_progress()
         self.save_state()
+
+    def _touch_progress(self) -> None:
+        """Record real backfill progress (a unit landed), separate from the
+        loop heartbeat: "loop alive" and "backfill moving" are different
+        facts, and a stalled backfill on a live loop must not read healthy."""
+        self._state["backfill"]["last_unit_at"] = utc_now_iso()
 
     def _advance_perday_cursor(self, family: str, day: dt.date) -> None:
         self._state["backfill"]["perday_cursor"][family] = day.isoformat()
+        self._touch_progress()
         self.save_state()
 
     def _absent_skip(self, family: str, now: float | None = None) -> bool:
@@ -480,6 +498,7 @@ class SyncEngine:
         if stage not in stages:
             stages.append(stage)
             self._sync_state_note("backfill", f"stage {stage} complete")
+        self._touch_progress()
         self.save_state()
 
     def _set_backfill_state(self) -> None:
@@ -904,15 +923,21 @@ class SyncEngine:
             self._sync_state_note("weekly_verify", "stop requested (shutdown)")
         except BudgetExhausted:
             self._sync_state_note("weekly_verify", "run budget spent")
-        finally:
+        else:
+            # only a completed pass counts: a stopped or budget-cut verify
+            # must run again next fire, not sleep for another 7 days
             self._state["weekly_verify_last"] = utc_now_iso()
+        finally:
             self.save_state()
 
     # -------------------------------------------------------- gap backfill
 
     def run_gap_backfill(self) -> None:
         with self._guarded_run("gap_backfill"):
-            self._gap_body()
+            try:
+                self._gap_body()
+            except StopRequested:
+                self._sync_state_note("gap_backfill", "stop requested (shutdown)")
 
     def _gap_body(self) -> None:
         """Nightly, after the sweep: scan daily_records and coverage for
@@ -973,7 +998,10 @@ class SyncEngine:
 
     def run_hourly(self) -> None:
         with self._guarded_run("hourly"):
-            self._hourly_body()
+            try:
+                self._hourly_body()
+            except StopRequested:
+                self._sync_state_note("hourly", "stop requested (shutdown)")
 
     def _hourly_body(self) -> None:
         """Hourly tier (§4.2): ranged families over yesterday..today, per-day
@@ -1242,9 +1270,14 @@ def request_stop() -> None:
 def reset_for_tests() -> None:
     global _ENGINE, _TASK
     with _ENGINE_LOCK:
+        task, _TASK = _TASK, None
         _ENGINE = None
-        _TASK = None
     _STOP.clear()
+    if task is not None and not task.done():
+        try:
+            task.cancel()
+        except RuntimeError:  # its loop is already closed
+            pass
 
 
 def start_cadence_task() -> asyncio.Task | None:
@@ -1271,8 +1304,15 @@ def start_cadence_task() -> asyncio.Task | None:
         return None
     global _ENGINE, _TASK
     with _ENGINE_LOCK:
-        if _TASK is not None and not _TASK.done():
+        loop = asyncio.get_running_loop()
+        if (_TASK is not None and not _TASK.done()
+                and not _TASK.cancelling()
+                and _TASK.get_loop() is loop):
             return _TASK
+        if _TASK is not None and not _TASK.done():
+            # bound to a loop that is gone (or being cancelled): never reuse it
+            log.warning("garmin sync cadence task is not usable in this loop; "
+                        "starting a new one")
         _STOP.clear()
         if _ENGINE is None:
             _ENGINE = SyncEngine(store)
@@ -1363,6 +1403,7 @@ async def _cadence_loop(engine_ref: SyncEngine) -> None:
                     None, _guarded_thread(engine_ref.run_hourly))
         except asyncio.CancelledError:
             _STOP.set()
+            engine_ref.stop.set()  # a run in the executor must abort too
             return
         except Exception:  # noqa: BLE001 — the cadence task itself must not die
             log.exception("cadence loop iteration failed (continuing)")

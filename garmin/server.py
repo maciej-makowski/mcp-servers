@@ -65,6 +65,14 @@ def _http_app():
 
     @contextlib.asynccontextmanager
     async def _app_lifespan(scope_app):
+        # The sync cadence is PROCESS-scoped: start it at ASGI startup so the
+        # deploy backfill runs as soon as the container is up, with or
+        # without a client session, and stop it only when the app tears down.
+        try:
+            readpath.init_from_env()
+            sync.start_cadence_task()
+        except Exception:  # noqa: BLE001 — the server must serve regardless
+            log.exception("archive store/sync startup failed (tools serve live)")
         try:
             async with session_lifespan(scope_app) as state:
                 yield state

@@ -475,18 +475,21 @@ def test_api_status_flags_a_frozen_backfill_as_stale(tmp_path, clean_tools, fake
     state_dir = store.root / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     frozen = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7))
+    stamp = frozen.isoformat(timespec="seconds")
     (state_dir / "sync-state.json").write_text(json.dumps({
-        "backfill": {"state": "running", "stages_complete": [1]},
-        "runs": {"last_nightly": {"date": "2026-11-16"}},
-        "heartbeat": {"tick_at": frozen.isoformat(timespec="seconds"),
-                      "phase": "running", "run": "backfill", "pid": 1},
-        "last_error": {"detail": "sync backfill crashed", "ts": frozen.isoformat()},
+        "backfill": {"state": "running", "stages_complete": [1],
+                     "last_unit_at": stamp},
+        "runs": {"last_nightly": {"started_at": stamp, "date": "2026-11-16"}},
+        "heartbeat": {"tick_at": stamp, "phase": "running", "run": "backfill",
+                      "pid": 1},
+        "last_error": {"detail": "sync backfill crashed", "ts": stamp},
     }))
     readpath.reset_for_tests(store, "live_only")
     block = readpath.status_block()
     assert block["backfill"]["state"] == "running"      # what the file claims
     assert block["backfill"]["stale"] is True           # what is actually true
-    assert block["backfill"]["last_progress_at"] == frozen.isoformat(timespec="seconds")
+    assert block["backfill"]["last_progress_at"] == stamp
+    assert block["backfill"]["progress_age_s"] >= 7 * 86400
     assert "stale since" in block["degraded"]
     assert "sync engine absent" in block["degraded"]
 

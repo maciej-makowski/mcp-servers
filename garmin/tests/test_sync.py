@@ -447,6 +447,9 @@ def test_cadence_rearms_after_a_session_teardown(clean_state, tmp_path, monkeypa
     monkeypatch.setattr(sync, "SyncEngine",
                         lambda st: engine(st, FakeClient(), max_calls=2))
 
+    def log_rows():
+        return store._query("SELECT ts FROM sync_log")
+
     async def scenario():
         readpath.reset_for_tests(store, "live_only")
         first = sync.start_cadence_task()
@@ -462,17 +465,18 @@ def test_cadence_rearms_after_a_session_teardown(clean_state, tmp_path, monkeypa
         assert first.done()
         assert sync.engine() is not None  # the engine outlives the session
 
-        # the next session must bring the loop back
+        # the next session must bring the loop back, and it must ACT: the
+        # re-armed loop runs its deploy backfill, which lands a sync_log row
+        before = len(log_rows())
         second = sync.start_cadence_task()
         assert second is not None and second is not first and not second.done()
         status = sync.cadence_status()
         assert status["task_alive"] is True and status["stop_requested"] is False
-
-        # ...and the published status must read healthy, not merely "running"
-        block = readpath.status_block()
-        assert block["cadence"]["task_alive"] is True
-        assert block["backfill"]["stale"] is False
-        assert "sync" not in (block["degraded"] or "")
+        for _ in range(100):
+            if len(log_rows()) > before:
+                break
+            await asyncio.sleep(0.05)
+        assert len(log_rows()) > before, "the re-armed loop never ran"
 
         sync.request_stop()
         second.cancel()
@@ -490,6 +494,47 @@ def test_cadence_rearms_after_a_session_teardown(clean_state, tmp_path, monkeypa
     readpath.reset_for_tests(None, "off")
 
 
+def test_cadence_task_bound_to_a_closed_loop_is_replaced(clean_state, tmp_path,
+                                                         monkeypatch):
+    """A task left pending in a loop that no longer exists is neither done nor
+    cancelled: reusing it is the same silent death as the Nov 21 stall, so a
+    new loop must get a new task."""
+    store = make_store(tmp_path, anchor=DAY)
+    monkeypatch.setattr(sync, "SyncEngine",
+                        lambda st: engine(st, FakeClient(), max_calls=1))
+    readpath.reset_for_tests(store, "live_only")
+
+    def arm_on_a_fresh_loop():
+        loop = asyncio.new_event_loop()
+        try:
+            task = loop.run_until_complete(_start())
+        finally:
+            loop.close()  # never cancelled, never finished: a dead owner
+        # a task we deliberately abandon on a closed loop: silence asyncio's
+        # "Task was destroyed but it is pending" noise for this one case
+        task._log_destroy_pending = False
+        return task
+
+    async def _start():
+        return sync.start_cadence_task()
+
+    stale = arm_on_a_fresh_loop()
+    assert stale is not None and not stale.done()
+
+    async def on_the_current_loop():
+        fresh = sync.start_cadence_task()
+        assert fresh is not None and fresh is not stale
+        assert sync.cadence_status()["task_alive"] is True
+        sync.request_stop()
+        fresh.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await fresh
+
+    asyncio.run(on_the_current_loop())
+    sync.reset_for_tests()
+    readpath.reset_for_tests(None, "off")
+
+
 def test_stop_is_logged_as_a_stop_not_a_spent_budget(tmp_path, clean_state):
     """A shutdown abort must not be recorded as "run budget spent": the
     indistinguishable pair is what made the Nov 21 stall unreadable."""
@@ -502,6 +547,37 @@ def test_stop_is_logged_as_a_stop_not_a_spent_budget(tmp_path, clean_state):
         "SELECT kind, detail FROM sync_log ORDER BY ts")]
     assert any("stop requested" in detail for detail in details)
     assert not any("budget spent" in detail for detail in details)
+
+
+def test_session_lifespan_never_stops_the_loop(clean_state, tmp_path, monkeypatch):
+    """The FastMCP lifespan runs once per MCP session. Entering and leaving it
+    twice must leave one live task: the old finally block stopped the loop for
+    good, which is the production bug this PR fixes."""
+    import server
+
+    store = make_store(tmp_path, anchor=DAY)
+    monkeypatch.setenv("GARMIN_STORE_DIR", str(store.root))
+    monkeypatch.setenv("GARMIN_STORE_MODE", "live_only")
+    monkeypatch.setattr(sync, "SyncEngine",
+                        lambda st: engine(st, FakeClient(), max_calls=1))
+
+    async def scenario():
+        readpath.reset_for_tests()
+        async with server._lifespan(server.mcp):
+            first = sync._TASK
+            assert first is not None
+        assert sync._TASK is first and not first.done()  # session ended, loop lived
+        async with server._lifespan(server.mcp):
+            assert sync._TASK is first               # no duplicate loop
+        assert sync._TASK is first and not first.done()
+        sync.request_stop()
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+
+    asyncio.run(scenario())
+    sync.reset_for_tests()
+    readpath.reset_for_tests(None, "off")
 
 
 def test_heartbeat_is_written_and_persisted(tmp_path, clean_state):

@@ -199,7 +199,11 @@ class Store:
     # -- atomic file io ----------------------------------------------------
 
     def _write_atomic(self, path: Path, payload: bytes) -> None:
-        tmp = path.with_name(path.name + ".tmp")
+        # Unique temp name: the sync engine writes state from two threads and
+        # a second writer must never truncate or replace another's temp file
+        # (the old fixed "<name>.tmp" made concurrent writers corrupt).
+        tmp = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             with open(tmp, "wb") as fh:
