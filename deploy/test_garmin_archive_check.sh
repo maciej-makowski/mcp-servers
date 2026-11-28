@@ -102,7 +102,7 @@ run_check() {  # run_check <sentinel: yes|no> [FAKE_MODE]
   if [ "$sentinel" = yes ]; then
     printf '2026-11-28T09:28:28Z UPLOADED garmin-archive-%s\n' "$TODAY" >"$WORK/pipeline.log"
   fi
-  FAKE_MODE="$mode" bash "$CHECK" >"$WORK/check.out" 2>&1
+  GARMIN_NOTICE_DIR="$WORK/notices" FAKE_MODE="$mode" bash "$CHECK" >"$WORK/check.out" 2>&1
   RC=$?
 }
 
@@ -182,6 +182,30 @@ assert_rc 0 "rotated sentinel still counts"
 # 10. no sentinel in either log is reported
 run_check no ok
 assert_reason "*sentinel missing*" "missing sentinel reported"
+
+# 11. an unhealthy run reaches the notify hook, and a healthy one does not
+NOTIFY_SRC="$HERE/garmin-archive-notify.sh"
+if [ -f "$NOTIFY_SRC" ]; then
+  printf '#!/usr/bin/env bash\nexec bash %q "$@"\n' "$NOTIFY_SRC" >"$WORK/notify.sh"
+  chmod +x "$WORK/notify.sh"
+  rm -rf "$WORK/notices"
+  run_check yes empty
+  if [ -s "$WORK/notices/notices.log" ] && grep -q "UNHEALTHY" "$WORK/notices/notices.log"; then
+    ok "unhealthy run queues a notice"
+  else
+    no "unhealthy run queues a notice"
+  fi
+  rm -rf "$WORK/notices"
+  run_check yes ok
+  if [ -s "$WORK/notices/notices.log" ]; then
+    no "healthy run queues no notice"
+  else
+    ok "healthy run queues no notice"
+  fi
+  assert_rc 0 "hook does not alter a healthy verdict"
+else
+  no "notify hook present for the integration case"
+fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]
