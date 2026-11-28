@@ -34,6 +34,14 @@ AGE_FILE=/var/tmp/garmin-archive-$DATE.age
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 
+# The script appends to its own log so a MANUAL run lands the UPLOADED
+# sentinel where the checker's grep looks for it. The cron line keeps its
+# `>> $LOG 2>&1` redirect (both append to the same file; idempotent). Without
+# this, a manual run prints the sentinel to the invoking terminal and
+# vanishes: the 2026-11-28 09:28 upload was real (Drive stamp verified) yet
+# the 09:30 checker alarmed "sentinel missing" because the log never saw it.
+exec >>"$LOG" 2>&1
+
 log "=== garmin-archive-backup start $DATE"
 
 if [ ! -d "$STORE_DIR" ]; then
@@ -188,6 +196,13 @@ try:
 except ValueError:
     raise SystemExit
 items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
+if not items and isinstance(data, dict):
+    # the relay prints structuredContent, which nests the payload under
+    # "data" (the #64 relay shape; the same unwrap the checker uses - a
+    # top-level-only read returned [] and the prune silently no-oped)
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        items = inner.get("items") or inner.get("results") or []
 refs = []
 for item in items:
     if not isinstance(item, dict):

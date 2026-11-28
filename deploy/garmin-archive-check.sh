@@ -42,7 +42,12 @@ log "=== garmin-archive-check start $TODAY"
 
 # Assertion 1: today's sentinel in the pipeline log.
 SENTINEL_OK=0
+# The rotated sibling (.log.1) is grepped too: a rotation landing between the
+# nightly write and this check must not blind the sentinel assertion (a
+# recently-booted box rotates its daily log late, mid-morning).
 if [ -r "$LOG" ] && grep -q "UPLOADED garmin-archive-$TODAY" "$LOG"; then
+  SENTINEL_OK=1
+elif [ -r "$LOG.1" ] && grep -q "UPLOADED garmin-archive-$TODAY" "$LOG.1"; then
   SENTINEL_OK=1
 fi
 
@@ -71,6 +76,12 @@ try:
 except Exception:
     print("NEWEST_ITEM=''; NEWEST_DATE=''; OLDEST_DATE=''"); raise SystemExit
 items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
+if not items and isinstance(data, dict):
+    # the relay prints structuredContent, which nests the payload under
+    # "data" (the #64 relay shape; a top-level-only read parsed nothing)
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        items = inner.get("items") or inner.get("results") or []
 best = ""
 best_date = ""
 oldest = ""
