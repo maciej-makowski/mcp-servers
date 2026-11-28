@@ -137,6 +137,15 @@ the top level) and tells an empty folder apart from a failed listing; install
 it to `/usr/local/sbin/` (0700, root) alongside the relay and the two
 scripts, or the checker reports a drive listing failure every day
 (`python3: can't open file '/usr/local/sbin/garmin-drive-listing.py'`).
+`deploy/garmin-archive-notify.sh` is the checker's alarm hook: it appends the
+message to a spool (`/var/lib/garmin-archive/notices.log`, bounded to 200
+lines) and always exits 0, so a notification can never change the verdict.
+Install it to `/etc/garmin-archive/notify.sh` (0755, root); without it the
+checker only writes its log. `deploy/garmin-notify-drain.sh` prints
+undelivered notices and stays silent otherwise, for a Hermes no-agent cron job
+(install to `~/.hermes/scripts/`), which is what puts the alarm in Maciek's
+chat.
 `deploy/test_garmin_drive_listing.py` pins the helper's contract and
 `deploy/test_garmin_archive_check.sh` runs the checker end to end against a
-stub relay (CI job `deploy-scripts`).
+stub relay, `deploy/test_garmin_archive_notify.sh` covers the hook and drain
+(CI job `deploy-scripts`).
