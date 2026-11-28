@@ -11,6 +11,7 @@
 # Deploy (root; this repo ships the script, the box gets the cron):
 #   install -o root -g root -m 0700 garmin-archive-backup.sh /usr/local/sbin/
 #   install -o root -g root -m 0700 garmin-mcp-relay.py /usr/local/sbin/
+#   install -o root -g root -m 0700 garmin-drive-listing.py /usr/local/sbin/
 #   /etc/cron.d/garmin-archive:  47 4 * * * root /usr/local/sbin/garmin-archive-backup.sh >> /var/log/garmin-archive.log 2>&1
 # One-time prerequisite: the /garmin-backups Drive folder exists
 # (the script creates it on first run when missing; the matrix doc's lesson).
@@ -25,6 +26,7 @@ STAMP_ROOT=/srv/backups/garmin
 LOG=/var/log/garmin-archive.log
 AGE_RECIPIENT_FILE=/etc/matrix-backup/age-recipient
 RELAY_PY=/usr/local/sbin/garmin-mcp-relay.py
+DRIVE_HELPER=/usr/local/sbin/garmin-drive-listing.py
 KEEP_LOCAL=7
 KEEP_DRIVE_DAYS=14
 DATE=$(date +%F)
@@ -180,25 +182,19 @@ log "UPLOADED garmin-archive-$DATE"
 # trash per batch with confirm=true as the script's standing operator
 # approval (recorded in the design). A failing prune never blocks anything:
 # the checker's retention assertion (Rev 9) alarms on drift.
-PRUNE_REFS="$(python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups"}}' 2>/dev/null | python3 -c '
-import datetime as dt, json, sys
-cutoff = (dt.date.today() - dt.timedelta(days=14)).isoformat()
-try:
-    data = json.loads(sys.stdin.read())
-except ValueError:
-    raise SystemExit
-items = data if isinstance(data, list) else data.get("items") or data.get("results") or []
-refs = []
-for item in items:
-    if not isinstance(item, dict):
-        continue
-    name = str(item.get("name") or "")
-    if not name.startswith("garmin-archive-") or not name.endswith(".age"):
-        continue
-    day = name[len("garmin-archive-"):-len(".age")]
-    if day < cutoff and item.get("link_id"):
-        refs.append(item["link_id"])
-print(json.dumps(refs))')"
+PRUNE_REFS=""
+PRUNE_LIST="$(mktemp /tmp/garmin-drive-prune.XXXXXX)" || PRUNE_LIST=""
+if [ -n "$PRUNE_LIST" ] \
+   && python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups"}}' >"$PRUNE_LIST" 2>>"$LOG" \
+   && PRUNE_REFS="$(python3 "$DRIVE_HELPER" prune-refs "$PRUNE_LIST" --keep-days "$KEEP_DRIVE_DAYS" 2>>"$LOG")"; then
+  :
+else
+  # A prune that cannot read the listing is not "nothing to prune": the
+  # checker's retention assertion (Rev 9) is what alarms on the drift.
+  log "WARN: drive prune listing failed (retention drift falls to the checker)"
+  PRUNE_REFS=""
+fi
+rm -f "$PRUNE_LIST"
 if [ -n "$PRUNE_REFS" ] && [ "$PRUNE_REFS" != "[]" ]; then
   TRASH_OUT="$(python3 "$RELAY_PY" \
     "$(printf '{"action":"trash","params":{"refs":%s},"confirm":true}' "$PRUNE_REFS")" 2>>"$LOG")"

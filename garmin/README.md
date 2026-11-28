@@ -131,3 +131,10 @@ stamps the store, encrypts with the matrix age recipient (M3), uploads to
 stamps locally; `deploy/garmin-archive-check.sh` (root cron 09:43) is the
 independent layer-2 checker that writes `state/backup-status.json` and
 alarms through the Hermes bot hook when the off-host copy goes stale.
+Both read the Proton Drive listing through `deploy/garmin-drive-listing.py`,
+which unwraps the `proton_drive` envelope (items live under `data`, not at
+the top level) and tells an empty folder apart from a failed listing; install
+it to `/usr/local/sbin/` (0700, root) alongside the relay and the two
+scripts, or the checker reports every day as an empty Drive folder.
+`deploy/test_garmin_drive_listing.py` pins that contract (CI job
+`deploy-scripts`).
