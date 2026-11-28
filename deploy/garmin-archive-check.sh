@@ -59,13 +59,24 @@ NEWEST_DATE=""
 OLDEST_DATE=""
 LIST_COUNT=""
 NEWEST_OK=0
-if LIST_OUT="$(python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups"}}' 2>/tmp/garmin-drive-list.$$.err)" \
-   && printf '%s\n' "$LIST_OUT" > /tmp/garmin-drive-list.$$.json; then
-  DRIVE_JSON=/tmp/garmin-drive-list.$$.json
+LIST_TMP="$(mktemp /tmp/garmin-drive-list.XXXXXX)" || LIST_TMP=""
+LIST_ERR_TMP="$(mktemp /tmp/garmin-drive-list-err.XXXXXX)" || LIST_ERR_TMP=""
+PARSE_ERR_TMP="$(mktemp /tmp/garmin-drive-parse-err.XXXXXX)" || PARSE_ERR_TMP=""
+# limit 0 asks for the WHOLE folder: a default page could miss the newest
+# stamp (a false "newest stamp none") or hide the oldest stamps from the
+# retention assertion.
+if [ -n "$LIST_TMP" ] && [ -n "$LIST_ERR_TMP" ] && [ -n "$PARSE_ERR_TMP" ] \
+   && LIST_OUT="$(python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups","limit":0}}' 2>"$LIST_ERR_TMP")" \
+   && printf '%s\n' "$LIST_OUT" > "$LIST_TMP"; then
+  DRIVE_JSON="$LIST_TMP"
 else
-  LIST_ERR="relay list failed: $(tr '\n' ' ' < /tmp/garmin-drive-list.$$.err 2>/dev/null | cut -c1-200 | sed 's/[[:space:]]*$//')"
+  LIST_ERR_DETAIL="$(tr '\n' ' ' < "$LIST_ERR_TMP" 2>/dev/null | cut -c1-200 | sed 's/[[:space:]]*$//')"
+  if [ -n "$LIST_ERR_DETAIL" ]; then
+    LIST_ERR="relay list failed: $LIST_ERR_DETAIL"
+  else
+    LIST_ERR="relay list failed (no diagnostics)"
+  fi
   log "WARN: proton relay drive list failed (transport, auth, or folder problem)"
-  DRIVE_JSON=/tmp/garmin-drive-list.$$.err
 fi
 # The newest item is read from the list by garmin-drive-listing.py; name
 # format garmin-archive-<date>.age. The same pass emits the oldest retained
@@ -74,10 +85,11 @@ fi
 # under "data" ({"success": ..., "data": {"items": [...]}}), and a top-level
 # reader sees an empty folder forever: live 2026-11-28 the day's upload sat in
 # /garmin-backups and this checker still reported "newest Drive item not under
-# 48 h ()". Every unusable answer — transport, auth, error envelope,
-# unparseable body — lands in LIST_ERR instead of passing as an empty folder.
+# 48 h (". Every unusable answer — transport, auth, error envelope, truncated
+# page, unparseable body — lands in LIST_ERR instead of passing as an empty
+# folder.
 if [ -z "$LIST_ERR" ]; then
-  if HELPER_OUT="$(python3 "$DRIVE_HELPER" newest "$DRIVE_JSON" 2>/tmp/garmin-drive-parse.$$.err)"; then
+  if HELPER_OUT="$(python3 "$DRIVE_HELPER" newest "$DRIVE_JSON" 2>"$PARSE_ERR_TMP")"; then
     while IFS='=' read -r key value; do
       case "$key" in
         NEWEST_ITEM) NEWEST_ITEM="$value" ;;
@@ -87,21 +99,29 @@ if [ -z "$LIST_ERR" ]; then
       esac
     done <<< "$HELPER_OUT"
   else
-    LIST_ERR="$(tr '\n' ' ' < /tmp/garmin-drive-parse.$$.err 2>/dev/null | cut -c1-300 | sed 's/[[:space:]]*$//')"
+    LIST_ERR="$(tr '\n' ' ' < "$PARSE_ERR_TMP" 2>/dev/null | cut -c1-300 | sed 's/[[:space:]]*$//')"
     [ -n "$LIST_ERR" ] || LIST_ERR="listing helper failed"
     log "WARN: drive listing unusable: $LIST_ERR"
   fi
 fi
-rm -f /tmp/garmin-drive-list.$$.json /tmp/garmin-drive-list.$$.err /tmp/garmin-drive-parse.$$.err
+[ -n "$LIST_TMP" ] && rm -f "$LIST_TMP"
+[ -n "$LIST_ERR_TMP" ] && rm -f "$LIST_ERR_TMP"
+[ -n "$PARSE_ERR_TMP" ] && rm -f "$PARSE_ERR_TMP"
 if [ -n "$NEWEST_DATE" ] && { [ "$NEWEST_DATE" = "$TODAY" ] || [ "$NEWEST_DATE" = "$YESTERDAY" ]; }; then
   NEWEST_OK=1
 fi
 # Rev 9 retention assertion: no garmin-archive-*.age older than 14 d (the
-# prune's own promise; a dead prune otherwise drifts invisibly).
+# prune's own promise; a dead prune otherwise drifts invisibly). Tri-state:
+# 1 pass, 0 fail, unknown when the listing failed, in which case the reason
+# says so instead of silently passing an assertion nobody could evaluate.
 CUTOFF=$(date -d "14 days ago" +%F 2>/dev/null || date -v-14d +%F)
-RETENTION_OK=0
-if [ -z "$OLDEST_DATE" ] || [ "$OLDEST_DATE" \> "$CUTOFF" ] || [ "$OLDEST_DATE" = "$CUTOFF" ]; then
+RETENTION_OK=unknown
+if [ -n "$LIST_ERR" ]; then
+  RETENTION_OK=unknown
+elif [ -z "$OLDEST_DATE" ] || [ "$OLDEST_DATE" \> "$CUTOFF" ] || [ "$OLDEST_DATE" = "$CUTOFF" ]; then
   RETENTION_OK=1
+else
+  RETENTION_OK=0
 fi
 
 if [ "$SENTINEL_OK" = 1 ] && [ "$NEWEST_OK" = 1 ] && [ "$RETENTION_OK" = 1 ]; then
@@ -118,7 +138,9 @@ else
       REASON="$REASON${REASON:+; }newest Drive item not under 48 h (newest stamp ${NEWEST_DATE:-none}; listing had ${LIST_COUNT:-unknown} items)"
     fi
   }
-  [ "$RETENTION_OK" = 1 ] || REASON="$REASON${REASON:+; }oldest retained stamp older than 14 d ($OLDEST_DATE; cutoff $CUTOFF)"
+  [ "$RETENTION_OK" = 0 ] && REASON="$REASON${REASON:+; }oldest retained stamp older than 14 d ($OLDEST_DATE; cutoff $CUTOFF)"
+  [ "$RETENTION_OK" = unknown ] && [ -n "$LIST_ERR" ] \
+    && REASON="$REASON${REASON:+; }retention unverified (listing failed)"
 fi
 
 LAST_UPLOAD="$NEWEST_DATE"

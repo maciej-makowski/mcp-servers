@@ -118,12 +118,92 @@ class FailureTests(unittest.TestCase):
         self.assertFailed({"success": True, "exit_code": 2, "meaning": "boom",
                            "data": {"items": []}}, "exit 2")
 
+    def test_failure_nested_inside_data(self):
+        self.assertFailed({"success": True,
+                           "data": {"items": [], "error": "listing truncated"}},
+                          "truncated")
+
     def test_gated_preview_refused(self):
         self.assertFailed({"applied": False, "dry_run": True,
                            "preview": {"action": "list"}}, "preview")
 
     def test_unparseable_output(self):
         self.assertFailed("<html>502 bad gateway</html>", "unparseable")
+
+    def test_truncated_page_refused(self):
+        self.assertFailed({"success": True,
+                           "data": {"count": 50, "total": 900,
+                                    "items": [{"name": "garmin-archive-2026-11-28.age"}]}},
+                          "truncated")
+
+    def test_missing_listing_data(self):
+        self.assertFailed({"success": True, "data": None}, "data is null")
+
+
+class NullAndOddShapeTests(unittest.TestCase):
+    def test_null_items_is_an_empty_folder(self):
+        proc, fields = run("newest", {"success": True, "data": {"items": None}})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(fields["LIST_COUNT"], "0")
+        self.assertEqual(fields["NEWEST_DATE"], "")
+
+    def test_path_only_item_matches(self):
+        proc, fields = run("newest", {"data": {"items": [
+            {"path": "garmin-archive-2026-11-07.age", "link_id": "p"}]}})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(fields["NEWEST_DATE"], "2026-11-07")
+
+    def test_list_count_prefers_envelope_total(self):
+        proc, fields = run("newest", {"data": {"total": 4, "count": 4, "items": [
+            {"name": "garmin-archive-2026-11-28.age"}]}})
+        self.assertEqual(proc.returncode, 3, proc.stderr)  # truncated, refuses
+
+
+class UsageTests(unittest.TestCase):
+    def runArgs(self, *argv):
+        return subprocess.run([sys.executable, HELPER, *argv],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_no_mode(self):
+        self.assertEqual(self.runArgs().returncode, 2)
+
+    def test_keep_days_zero_refused(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            handle.write("[]")
+            path = handle.name
+        try:
+            proc = self.runArgs("prune-refs", path, "--keep-days", "0")
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("at least 1", proc.stderr)
+
+    def test_keep_days_rejected_elsewhere(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            handle.write("[]")
+            path = handle.name
+        try:
+            proc = self.runArgs("newest", path, "--keep-days", "14")
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_missing_file(self):
+        proc = self.runArgs("newest", "/nonexistent/nope.json")
+        self.assertEqual(proc.returncode, 3)
+
+
+class CheckModeTests(unittest.TestCase):
+    def test_successful_envelope(self):
+        proc, _ = run("check", {"success": True, "exit_code": 0,
+                                "data": {"items": []}})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_failed_trash_envelope(self):
+        proc, _ = run("check", {"success": False, "exit_code": 1,
+                                "meaning": "not found"})
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("not found", proc.stderr)
 
 
 class PruneTests(unittest.TestCase):
@@ -135,6 +215,16 @@ class PruneTests(unittest.TestCase):
         proc, _ = run("prune-refs", payload)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(proc.stdout), ["old"])
+
+    def test_malformed_stamp_names_never_pruned(self):
+        payload = {"data": {"items": [
+            {"name": "garmin-archive-.age", "link_id": "empty-day"},
+            {"name": "garmin-archive-2.age", "link_id": "short-day"},
+            {"name": "garmin-archive-2000-01-01.age.bak", "link_id": "suffix"},
+            {"name": "garmin-archive-2000-01-01.age", "link_id": "real"}]}}
+        proc, _ = run("prune-refs", payload)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), ["real"])
 
     def test_keep_days_override(self):
         payload = {"data": {"items": [

@@ -183,24 +183,41 @@ log "UPLOADED garmin-archive-$DATE"
 # approval (recorded in the design). A failing prune never blocks anything:
 # the checker's retention assertion (Rev 9) alarms on drift.
 PRUNE_REFS=""
+PRUNE_LISTED=0
 PRUNE_LIST="$(mktemp /tmp/garmin-drive-prune.XXXXXX)" || PRUNE_LIST=""
+# limit 0 asks for the WHOLE folder: a truncated page would hide the oldest
+# stamps from the prune (and, on a very old folder, from the checker).
 if [ -n "$PRUNE_LIST" ] \
-   && python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups"}}' >"$PRUNE_LIST" 2>>"$LOG" \
+   && python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups","limit":0}}' >"$PRUNE_LIST" 2>>"$LOG" \
    && PRUNE_REFS="$(python3 "$DRIVE_HELPER" prune-refs "$PRUNE_LIST" --keep-days "$KEEP_DRIVE_DAYS" 2>>"$LOG")"; then
-  :
+  PRUNE_LISTED=1
 else
   # A prune that cannot read the listing is not "nothing to prune": the
   # checker's retention assertion (Rev 9) is what alarms on the drift.
   log "WARN: drive prune listing failed (retention drift falls to the checker)"
   PRUNE_REFS=""
 fi
-rm -f "$PRUNE_LIST"
-if [ -n "$PRUNE_REFS" ] && [ "$PRUNE_REFS" != "[]" ]; then
-  TRASH_OUT="$(python3 "$RELAY_PY" \
-    "$(printf '{"action":"trash","params":{"refs":%s},"confirm":true}' "$PRUNE_REFS")" 2>>"$LOG")"
-  log "drive prune: trashed older-than-14d stamps (trash relay rc $?; out: ${TRASH_OUT:0:120})"
-else
-  log "drive prune: nothing older than 14 d"
+[ -n "$PRUNE_LIST" ] && rm -f "$PRUNE_LIST"
+if [ "$PRUNE_LISTED" = 1 ]; then
+  if [ -n "$PRUNE_REFS" ] && [ "$PRUNE_REFS" != "[]" ]; then
+    TRASH_OUT="$(python3 "$RELAY_PY" \
+      "$(printf '{"action":"trash","params":{"refs":%s},"confirm":true}' "$PRUNE_REFS")" 2>>"$LOG")"
+    TRASH_RC=$?
+    # The relay returns rc 0 for ANY structuredContent, including a failed
+    # call ({"success": false, "exit_code": 1, "meaning": "not found"}), so
+    # the log line alone would report a prune that never happened.
+    TRASH_TMP="$(mktemp /tmp/garmin-drive-trash.XXXXXX)" || TRASH_TMP=""
+    if [ "$TRASH_RC" -eq 0 ] && [ -n "$TRASH_TMP" ] \
+       && printf '%s\n' "$TRASH_OUT" >"$TRASH_TMP" \
+       && python3 "$DRIVE_HELPER" check "$TRASH_TMP" 2>>"$LOG"; then
+      log "drive prune: trashed older-than-14d stamps (out: ${TRASH_OUT:0:120})"
+    else
+      log "WARN: drive prune trash failed (relay rc $TRASH_RC; the checker retention assertion catches the drift)"
+    fi
+    [ -n "$TRASH_TMP" ] && rm -f "$TRASH_TMP"
+  else
+    log "drive prune: nothing older than 14 d"
+  fi
 fi
 
 log "=== garmin-archive-backup done $DATE"

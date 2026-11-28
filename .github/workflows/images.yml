@@ -55,6 +55,16 @@ jobs:
         run: python3 deploy/test_garmin_drive_listing.py
       - name: garmin relay stub tests
         run: python3 deploy/test_garmin_mcp_relay.py
+      # the shell consumers are where the regression lived: parse them and
+      # run the checker end to end against a stub relay
+      - name: shell syntax
+        run: |
+          bash -n deploy/garmin-archive-check.sh
+          bash -n deploy/garmin-archive-backup.sh
+      - name: shellcheck
+        run: shellcheck -S warning deploy/garmin-archive-check.sh deploy/garmin-archive-backup.sh deploy/test_garmin_archive_check.sh
+      - name: checker end-to-end (stub relay)
+        run: bash deploy/test_garmin_archive_check.sh
 
   changes:
     runs-on: ubuntu-latest
@@ -99,9 +109,10 @@ jobs:
               - '.github/workflows/images.yml'
 
   build:
-    needs: [tests, changes]
-    # build runs only when tests passed AND paths-filter succeeded.
-    if: ${{ !cancelled() && needs.tests.result == 'success' && needs.changes.result == 'success' }}
+    needs: [tests, changes, deploy-scripts]
+    # build runs only when tests and the deploy scripts passed AND
+    # paths-filter succeeded.
+    if: ${{ !cancelled() && needs.tests.result == 'success' && needs.changes.result == 'success' && needs.deploy-scripts.result == 'success' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
