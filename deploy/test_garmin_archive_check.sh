@@ -175,7 +175,7 @@ assert_reason "*drive listing failed*" "missing helper is loud"
 # 9. a rotation that moved today's sentinel aside must not blind the check
 run_check no ok
 printf '2026-11-28T04:47:09Z UPLOADED garmin-archive-%s\n' "$TODAY" >"$WORK/pipeline.log.1"
-FAKE_MODE=ok bash "$CHECK" >"$WORK/check.out" 2>&1
+GARMIN_NOTICE_DIR="$WORK/notices" FAKE_MODE=ok bash "$CHECK" >"$WORK/check.out" 2>&1
 RC=$?
 assert_rc 0 "rotated sentinel still counts"
 

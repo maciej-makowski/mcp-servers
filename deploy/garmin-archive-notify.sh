@@ -12,43 +12,63 @@
 # so the message reaches Maciek in the chat. Until that job exists the notice
 # is still on disk, greppable, and the checker's log lines remain authoritative.
 #
+# The checker runs with `umask 077`, so every mode here is set explicitly: a
+# 0700 spool or a 0600 spool file would make the unprivileged drain blind, and
+# the alarm would go nowhere with no diagnostic.
+#
 # Environment:
-#   GARMIN_NOTICE_DIR  spool directory (default /var/lib/garmin-archive)
+#   GARMIN_NOTICE_DIR   spool directory (default /var/lib/garmin-archive)
+#   GARMIN_NOTICE_FILE  full spool path (overrides the directory)
 #
 # Deploy (root):
+#   install -d -o root -g root -m 0755 /var/lib/garmin-archive
 #   install -o root -g root -m 0755 garmin-archive-notify.sh \
 #     /etc/garmin-archive/notify.sh
 set -u
 
 SPOOL_DIR="${GARMIN_NOTICE_DIR:-/var/lib/garmin-archive}"
-NOTICE="$SPOOL_DIR/notices.log"
+NOTICE="${GARMIN_NOTICE_FILE:-$SPOOL_DIR/notices.log}"
 KEEP_LINES=200
 
 message="${*:-garmin archive checker alarm (no message given)}"
-printf 'queued notice: %s\n' "$message"
+# One line per notice: embedded newlines and tabs would break the
+# line-per-notice shape both the trim and the drain rely on.
+flat="$(printf '%s' "$message" | tr '\n\r\t' '   ')"
+stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-mkdir -p "$SPOOL_DIR" 2>/dev/null || {
-  printf 'notify: cannot create %s (notice only in the caller log)\n' "$SPOOL_DIR" >&2
+fail() {  # fail <what>
+  printf 'notify: %s (alarm still recorded in the caller log)\n' "$1" >&2
   exit 0
 }
 
-stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-# One line per notice: tabs and newlines inside the message would break the
-# line-per-notice shape the drain relies on.
-flat="$(printf '%s' "$message" | tr '\n\r\t' '   ')"
-if ! printf '%s\t%s\n' "$stamp" "$flat" >>"$NOTICE"; then
-  printf 'notify: cannot append to %s\n' "$NOTICE" >&2
-  exit 0
-fi
-chmod 0644 "$NOTICE" 2>/dev/null || true
+install -d -m 0755 "$SPOOL_DIR" 2>/dev/null || fail "cannot create $SPOOL_DIR"
 
-# Bound the spool: a checker that fails every day for months must not grow an
-# unbounded file. The drain reads whole lines and tolerates the rename.
-lines="$(wc -l <"$NOTICE" 2>/dev/null || printf '0')"
-case "$lines" in '' | *[!0-9]*) lines=0 ;; esac
-if [ "$lines" -gt "$KEEP_LINES" ]; then
-  tail -n "$KEEP_LINES" "$NOTICE" >"$NOTICE.tmp" 2>/dev/null &&
-    mv -f "$NOTICE.tmp" "$NOTICE" 2>/dev/null || rm -f "$NOTICE.tmp" 2>/dev/null
+append_notice() {
+  printf '%s\t%s\n' "$stamp" "$flat" >>"$NOTICE" || return 1
+  chmod 0644 "$NOTICE" 2>/dev/null || return 1
+  # Bound the spool: a checker failing every day for months must not grow an
+  # unbounded file. The temp file is chmod'ed before the rename, because it
+  # inherits the caller's umask and would otherwise land 0600.
+  lines="$(wc -l <"$NOTICE" 2>/dev/null)" || return 1
+  case "$lines" in '' | *[!0-9]*) lines=0 ;; esac
+  if [ "$lines" -gt "$KEEP_LINES" ]; then
+    tail -n "$KEEP_LINES" "$NOTICE" >"$NOTICE.tmp" 2>/dev/null &&
+      chmod 0644 "$NOTICE.tmp" 2>/dev/null &&
+      mv -f "$NOTICE.tmp" "$NOTICE" 2>/dev/null || {
+        rm -f "$NOTICE.tmp" 2>/dev/null
+        return 1
+      }
+  fi
+  return 0
+}
+
+# The append and the trim hold a lock so a manual checker run overlapping the
+# 09:43 cron cannot lose a notice to the rename.
+if command -v flock >/dev/null 2>&1; then
+  (flock 9 && append_notice) 9>"$SPOOL_DIR/notices.lock" || fail "cannot lock $SPOOL_DIR/notices.lock"
+else
+  append_notice || fail "cannot append to $NOTICE"
 fi
 
+printf 'queued notice: %s\n' "$message"
 exit 0
