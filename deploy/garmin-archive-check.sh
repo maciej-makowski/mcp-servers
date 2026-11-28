@@ -43,8 +43,12 @@ log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 log "=== garmin-archive-check start $TODAY"
 
 # Assertion 1: today's sentinel in the pipeline log.
+# The rotated sibling (.log.1) is grepped too: a rotation landing between the
+# nightly write and this check must not blind the sentinel assertion.
 SENTINEL_OK=0
 if [ -r "$LOG" ] && grep -q "UPLOADED garmin-archive-$TODAY" "$LOG"; then
+  SENTINEL_OK=1
+elif [ -r "$LOG.1" ] && grep -q "UPLOADED garmin-archive-$TODAY" "$LOG.1"; then
   SENTINEL_OK=1
 fi
 

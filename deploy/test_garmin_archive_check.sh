@@ -97,7 +97,7 @@ STATUS="$WORK/store/state/backup-status.json"
 
 run_check() {  # run_check <sentinel: yes|no> [FAKE_MODE]
   local sentinel="$1" mode="${2:-ok}"
-  rm -f "$STATUS"
+  rm -f "$STATUS" "$WORK/pipeline.log.1"
   : >"$WORK/pipeline.log"
   if [ "$sentinel" = yes ]; then
     printf '2026-11-28T09:28:28Z UPLOADED garmin-archive-%s\n' "$TODAY" >"$WORK/pipeline.log"
@@ -172,7 +172,14 @@ run_check yes ok
 mv "$WORK/listing.py.off" "$WORK/listing.py"
 assert_reason "*drive listing failed*" "missing helper is loud"
 
-# 9. no sentinel in the log is still reported
+# 9. a rotation that moved today's sentinel aside must not blind the check
+run_check no ok
+printf '2026-11-28T04:47:09Z UPLOADED garmin-archive-%s\n' "$TODAY" >"$WORK/pipeline.log.1"
+FAKE_MODE=ok bash "$CHECK" >"$WORK/check.out" 2>&1
+RC=$?
+assert_rc 0 "rotated sentinel still counts"
+
+# 10. no sentinel in either log is reported
 run_check no ok
 assert_reason "*sentinel missing*" "missing sentinel reported"
 
