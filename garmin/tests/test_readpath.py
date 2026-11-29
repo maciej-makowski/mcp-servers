@@ -490,8 +490,48 @@ def test_api_status_flags_a_frozen_backfill_as_stale(tmp_path, clean_tools, fake
     assert block["backfill"]["stale"] is True           # what is actually true
     assert block["backfill"]["last_progress_at"] == stamp
     assert block["backfill"]["progress_age_s"] >= 7 * 86400
+    assert block["backfill"]["stale_reason"] == "sync loop is not running"
     assert "stale since" in block["degraded"]
     assert "sync engine absent" in block["degraded"]
+
+
+def test_backfill_liveness_rules():
+    """The staleness rules themselves: a fresh fire is healthy with no units
+    yet, a wedged fire is not, and an idle store needs a recent run."""
+    from garmin_mcp.readpath import _backfill_liveness
+
+    now = dt.datetime.now(dt.timezone.utc)
+    live = {"heartbeat_age_s": 5}
+
+    def stamp(seconds):
+        return (now - dt.timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+    fresh_fire = _backfill_liveness({}, {"runs": {"started_at": stamp(30)}},
+                                    live, True, now, 3600)
+    assert fresh_fire["stale"] is False
+    assert fresh_fire["in_flight"] is True
+
+    wedged = _backfill_liveness(
+        {"last_unit_at": stamp(7300)},
+        {"runs": {"started_at": stamp(7200), "last_unit_at": stamp(7300)}},
+        live, True, now, 3600)
+    assert wedged["stale"] is True
+    assert wedged["stale_reason"].startswith("no sync advance")
+
+    nightly_done = _backfill_liveness(
+        {}, {"runs": {"last_run": {"ended_at": stamp(3 * 3600)}}},
+        live, False, now, 3600)
+    assert nightly_done["stale"] is False
+
+    abandoned = _backfill_liveness(
+        {}, {"runs": {"last_run": {"ended_at": stamp(4 * 86400)}}},
+        live, False, now, 3600)
+    assert abandoned["stale"] is True
+
+    dead_loop = _backfill_liveness({}, {}, {"heartbeat_age_s": 4 * 86400},
+                                   True, now, 3600)
+    assert dead_loop["stale"] is True
+    assert dead_loop["stale_reason"] == "sync loop is not running"
 
 
 def test_api_status_off_host_stale_alarm(tmp_path, clean_tools, fake):

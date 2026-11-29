@@ -38,6 +38,7 @@ from typing import Any
 from garmin_mcp import families
 
 STORE_SCHEMA_VERSION = "1"
+_TEMP_SWEPT_DIRS: set[str] = set()   # directories already swept for stale temps
 
 _DATE_KEYS = ("calendarDate", "calendar_date", "date", "startDate", "start_date")
 
@@ -223,23 +224,28 @@ class Store:
 
     @staticmethod
     def _reap_stale_temps(path: Path) -> None:
-        """Drop leftovers from a killed writer.
+        """Drop leftovers from a killed writer, once per directory.
 
-        Temp names are unique per pid and thread, so unlike the old fixed
-        name the next write does not reclaim them; a SIGKILL mid-write would
-        otherwise leave one behind forever. Only temps an hour old go, so a
+        Temp names are unique per pid and thread, so the next write no longer
+        reclaims them; a SIGKILL mid-write would leave one behind forever.
+        The sweep is directory-wide (a chunk or an activity file may never be
+        rewritten) and runs once per process. Only temps an hour old go, so a
         live writer's file is never touched.
         """
+        directory = str(path.parent)
+        if directory in _TEMP_SWEPT_DIRS:
+            return
         cutoff = time.time() - 3600
         try:
-            for leftover in path.parent.glob(f"{path.name}.*.tmp"):
+            for leftover in path.parent.glob("*.tmp"):
                 try:
                     if leftover.stat().st_mtime < cutoff:
                         leftover.unlink()
                 except OSError:
                     pass
         except OSError:
-            pass
+            return  # retry on a later write
+        _TEMP_SWEPT_DIRS.add(directory)
 
     @staticmethod
     def _fsync_dir(path: Path) -> None:

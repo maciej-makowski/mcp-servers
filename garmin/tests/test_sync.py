@@ -550,14 +550,16 @@ def test_stop_is_logged_as_a_stop_not_a_spent_budget(tmp_path, clean_state):
 
 
 def test_session_lifespan_never_stops_the_loop(clean_state, tmp_path, monkeypatch):
-    """The FastMCP lifespan runs once per MCP session. Entering and leaving it
-    twice must leave one live task: the old finally block stopped the loop for
-    good, which is the production bug this PR fixes."""
+    """The FastMCP lifespan runs once per MCP session. Leaving it must not stop
+    sync: the old finally block stopped the loop for good, which is the
+    production bug. The tick is shortened so a stop would land inside the test.
+    """
     import server
 
     store = make_store(tmp_path, anchor=DAY)
     monkeypatch.setenv("GARMIN_STORE_DIR", str(store.root))
     monkeypatch.setenv("GARMIN_STORE_MODE", "live_only")
+    monkeypatch.setattr(sync, "CADENCE_TICK_S", 0.05)
     monkeypatch.setattr(sync, "SyncEngine",
                         lambda st: engine(st, FakeClient(), max_calls=1))
 
@@ -566,10 +568,15 @@ def test_session_lifespan_never_stops_the_loop(clean_state, tmp_path, monkeypatc
         async with server._lifespan(server.mcp):
             first = sync._TASK
             assert first is not None
-        assert sync._TASK is first and not first.done()  # session ended, loop lived
+        # several ticks after the session ended: a stop would have landed by now
+        await asyncio.sleep(0.4)
+        assert sync.cadence_status()["stop_requested"] is False
+        assert sync.engine().stop.is_set() is False
+        assert first.done() is False
         async with server._lifespan(server.mcp):
             assert sync._TASK is first               # no duplicate loop
-        assert sync._TASK is first and not first.done()
+        await asyncio.sleep(0.4)
+        assert first.done() is False
         sync.request_stop()
         first.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -578,6 +585,21 @@ def test_session_lifespan_never_stops_the_loop(clean_state, tmp_path, monkeypatc
     asyncio.run(scenario())
     sync.reset_for_tests()
     readpath.reset_for_tests(None, "off")
+
+
+def test_crashing_backfill_is_not_recorded_as_a_completed_run(tmp_path, clean_state):
+    """A pass that crashed must not look like a finished run, or the staleness
+    verdict flips to healthy on the strength of the crash itself."""
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, FakeClient(), max_calls=5)
+
+    def boom():
+        raise RuntimeError("stage exploded")
+
+    eng._stage_activities = boom  # the crash lands inside the pass
+    eng.run_backfill()
+    assert eng.state["last_error"] is not None
+    assert eng.state["runs"]["last_run"] is None  # no phantom completion
 
 
 def test_app_lifespan_starts_sync_without_a_session(clean_state, tmp_path,
@@ -593,6 +615,7 @@ def test_app_lifespan_starts_sync_without_a_session(clean_state, tmp_path,
     monkeypatch.setenv("GARMIN_STORE_MODE", "live_only")
     monkeypatch.setattr(sync, "SyncEngine",
                         lambda st: engine(st, FakeClient(), max_calls=1))
+    monkeypatch.setattr(sync, "CADENCE_TICK_S", 0.05)
     app = server._http_app().app  # the inner Starlette app (auth is separate)
 
     async def scenario():
@@ -601,6 +624,8 @@ def test_app_lifespan_starts_sync_without_a_session(clean_state, tmp_path,
         async with app.router.lifespan_context(app):
             task = sync._TASK
             assert task is not None and not task.done()  # no session needed
+            await asyncio.sleep(0.3)
+            assert task.done() is False                  # and it keeps running
         sync.request_stop()
         if not task.done():
             task.cancel()

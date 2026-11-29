@@ -75,6 +75,7 @@ PROBE_MAX_ATTEMPTS = 3
 ABSENT_RECHECK_DAYS = 7
 HEARTBEAT_TICK_MIN_S = 60          # idle heartbeat write throttle (§4.1 liveness)
 HEARTBEAT_STALE_SECONDS = 60 * 60  # a frozen heartbeat past this is unhealthy
+CADENCE_TICK_S = 20                # the loop's timer resolution
 
 ENV_MAX_CALLS = "GARMIN_SYNC_MAX_CALLS"
 ENV_PACING_S = "GARMIN_SYNC_PACING_S"
@@ -179,7 +180,8 @@ class SyncEngine:
             "watermarks": {},
             "absent_families": {},
             "circuits": {},
-            "runs": {"last_nightly": None, "last_run": None},
+            "runs": {"last_nightly": None, "last_run": None,
+                     "started_at": None, "last_unit_at": None},
             "weekly_verify_last": None,
             "totals": {"calls": 0},
             "last_error": None,
@@ -458,10 +460,18 @@ class SyncEngine:
         self.save_state()
 
     def _touch_progress(self) -> None:
-        """Record real backfill progress (a unit landed), separate from the
-        loop heartbeat: "loop alive" and "backfill moving" are different
-        facts, and a stalled backfill on a live loop must not read healthy."""
-        self._state["backfill"]["last_unit_at"] = utc_now_iso()
+        """Record real progress (a unit landed), separate from the loop
+        heartbeat: "loop alive" and "sync moving" are different facts, and a
+        stalled backfill on a live loop must not read healthy.
+
+        Two clocks: ``runs.last_unit_at`` moves for any run kind, while
+        ``backfill.last_unit_at`` moves only for the backfill (and outside
+        runs, so the first deploy pass counts).
+        """
+        now = utc_now_iso()
+        self._state["runs"]["last_unit_at"] = now
+        if self._current_run in (None, "backfill"):
+            self._state["backfill"]["last_unit_at"] = now
 
     def _advance_perday_cursor(self, family: str, day: dt.date) -> None:
         self._state["backfill"]["perday_cursor"][family] = day.isoformat()
@@ -526,13 +536,19 @@ class SyncEngine:
         with self._guarded_run("backfill"):
             try:
                 self._backfill_body()
-            finally:
+            except (StopRequested, BudgetExhausted, CircuitOpen):
+                raise  # the body already logged it; the pass did not finish
+            except StoreError:
+                raise  # logged by the body; a failed pass is not a run
+            else:
                 # a completed pass is a run: record it so liveness does not
-                # depend on the nightly/sweep kinds having fired yet
+                # depend on the nightly/sweep kinds having fired yet. A crash
+                # deliberately leaves this alone, so staleness still shows.
                 self._state["runs"]["last_run"] = {
                     "kind": "backfill", "ended_at": utc_now_iso(),
                     "calls": self._calls_used,
                 }
+            finally:
                 self.save_state()
 
     def _backfill_body(self) -> None:
@@ -1211,6 +1227,7 @@ class SyncEngine:
             self.engine._calls_used = 0
             self.engine._last_call_start = 0.0
             self.engine._current_run = self.kind
+            self.engine._state["runs"]["started_at"] = utc_now_iso()
             self.engine.touch_heartbeat("running", self.kind, force=True)
             return self
 
@@ -1328,7 +1345,10 @@ def start_cadence_task() -> asyncio.Task | None:
         if _ENGINE is None:
             _ENGINE = SyncEngine(store)
         else:
-            _ENGINE.stop.clear()  # a re-armed loop must not inherit a stop
+            if not _ENGINE.run_lock.locked():
+                # a re-armed loop must not inherit a stop; while an abandoned
+                # run still holds the lock, let it observe the stop first
+                _ENGINE.stop.clear()
         _ENGINE.touch_heartbeat("idle", force=True)
         _TASK = asyncio.ensure_future(_cadence_loop(_ENGINE))
         _TASK.add_done_callback(_cadence_finished)
@@ -1392,7 +1412,7 @@ async def _cadence_loop(engine_ref: SyncEngine) -> None:
     last_hourly_hour: tuple[dt.date, int] | None = None
     while not _STOP.is_set():
         try:
-            await asyncio.sleep(20)
+            await asyncio.sleep(CADENCE_TICK_S)
             if _STOP.is_set():
                 return
             engine_ref.touch_heartbeat("idle")

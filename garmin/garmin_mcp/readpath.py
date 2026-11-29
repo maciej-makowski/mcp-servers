@@ -671,9 +671,12 @@ def status_block(now: dt.datetime | None = None) -> dict[str, Any] | None:
         block["degraded_reasons"] = [f"index unreadable: {exc}"]
         block["last_error"] = str(exc)
     except (TypeError, AttributeError, ValueError) as exc:
-        # a malformed state file must degrade the block, never fail the tool
-        block["degraded"] = f"store block unreadable: {exc}"
-        block["degraded_reasons"] = [f"store block unreadable: {exc}"]
+        # a bug in the assembly or a malformed state file must degrade the
+        # block, never fail the tool; keep whatever was already gathered
+        log.exception("garmin status block assembly failed")
+        reason = f"status incomplete: {exc}"
+        block["degraded_reasons"] = [*(block.get("degraded_reasons") or []), reason]
+        block["degraded"] = "; ".join(block["degraded_reasons"])
         block["last_error"] = str(exc)
     block["off_host"] = _off_host(s, now)
     return block
@@ -746,32 +749,45 @@ def _backfill_liveness(backfill_state: dict[str, Any], run_state: dict[str, Any]
     last_run = runs.get("last_run") if isinstance(runs.get("last_run"), dict) else {}
     last_nightly = (runs.get("last_nightly")
                     if isinstance(runs.get("last_nightly"), dict) else {})
+    sync_unit_at = runs.get("last_unit_at")
+    started_at = runs.get("started_at")
     last_run_at = last_run.get("ended_at") or last_nightly.get("started_at")
     progress_age = _age_seconds(progress_at, now)
+    sync_age = _age_seconds(sync_unit_at, now)
+    started_age = _age_seconds(started_at, now)
     run_age = _age_seconds(last_run_at, now)
     window = max(stale_seconds, NIGHTLY_STALE_SECONDS)
     if _cadence_stale(cadence, stale_seconds):
         stale, reason = True, "sync loop is not running"
     elif in_flight:
-        # a run that keeps its thread busy touches progress every unit/page,
-        # so a silent hour while holding the lock means it is wedged
-        stale = progress_age is None or progress_age > stale_seconds
-        reason = (f"backfill stopped advancing since {progress_at}"
-                  if stale else None)
+        # a live fire is healthy while it is doing work: a unit, a run, or
+        # the fire's own start within the window. A run that holds the lock
+        # with nothing landing for an hour is wedged.
+        ages = [age for age in (progress_age, sync_age, started_age)
+                if age is not None]
+        activity_age = min(ages) if ages else None
+        stale = activity_age is None or activity_age > stale_seconds
+        if not stale:
+            reason = None
+        elif progress_at is None and sync_unit_at is None:
+            reason = "no unit has landed yet for the running fire"
+        else:
+            reason = f"no sync advance since {sync_unit_at or progress_at}"
     else:
-        fresh = ((progress_age is not None and progress_age <= window)
-                 or (run_age is not None and run_age <= window))
+        fresh = any(age is not None and age <= window
+                    for age in (progress_age, sync_age, run_age))
         stale = not fresh
         if not stale:
             reason = None
-        elif last_run_at is None and progress_at is None:
+        elif last_run_at is None and progress_at is None and sync_unit_at is None:
             reason = "no sync activity recorded yet"
         else:
-            reason = f"no sync advance since {progress_at or last_run_at}"
+            reason = f"no sync advance since {sync_unit_at or progress_at or last_run_at}"
     return {
         "in_flight": in_flight,
         "last_progress_at": progress_at,
         "progress_age_s": progress_age,
+        "sync_last_progress_at": sync_unit_at,
         "last_run_at": last_run_at,
         "stale": stale,
         "stale_reason": reason,
