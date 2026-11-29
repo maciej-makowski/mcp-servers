@@ -1533,8 +1533,10 @@ def _send_sweep_cases(spool: Path) -> list[dict]:
 
 
 def test_send_forbidden_flags_sweep(rec, spool):
-    """Test 12: no send argv in any case carries the unwired compose flags
-    (D7) or a bare `--attach` element (attach values ride the equals form)."""
+    """Test 12: no send argv in any case carries the flags send does not wire
+    (D7) or a bare `--attach` element (attach values ride the equals form).
+    ``--html`` is wired as of the body-format change, but only a caller that
+    asks for ``format: html`` gets it, and none of these cases does."""
     rec["proc"] = proc_json(_sent_payload())
     forbidden = [
         "--cc", "--bcc", "--attach-inline", "--html", "--eml", "--from",
@@ -1912,9 +1914,10 @@ def test_drafts_send_forbidden_flags_sweep(rec):
 
 
 def test_reply_draft_forbidden_flags_sweep(rec, spool):
-    """Test 15: no reply_draft argv carries the unwired compose flags, any
+    """Test 15: no reply_draft argv carries the flags a reply does not wire, any
     delivery or EO flag, or --no-quote (D7); --draft always present, before
-    the `--`."""
+    the `--`. ``--html`` and ``--html=false`` are the body-format pair and
+    none of these cases asks for a format."""
     rec["proc"] = proc_json(_saved_payload())
     forbidden = [
         "--to", "--cc", "--bcc", "--attach", "--attach-inline", "--html",
@@ -1943,8 +1946,8 @@ def test_reply_draft_forbidden_flags_sweep(rec, spool):
 
 def test_drafts_create_forbidden_flags_sweep(rec, spool):
     """Test 16: no drafts_create argv carries --cc, --bcc, --attach,
-    --attach-inline, --html, --eml, --from, --no-signature, or
-    --request-receipt (D7)."""
+    --attach-inline, --eml, --from, --no-signature or --request-receipt (D7),
+    and none of these cases asks for a format, so --html must be absent too."""
     rec["proc"] = proc_json(_created_payload())
     forbidden = [
         "--cc", "--bcc", "--attach", "--attach-inline", "--html", "--eml",

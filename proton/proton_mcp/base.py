@@ -157,7 +157,15 @@ class _BaseTool:
             params["confirm"] = confirm
         fmt_err = self._format_error(action, params)
         if fmt_err:
-            return self._validation_error(fmt_err)
+            # A gated action's refusal rides the same shape every other
+            # pre-run refusal on that action produces: the result envelope
+            # when the caller asked to act, the dry-run envelope otherwise.
+            refusal = self._validation_error(fmt_err)
+            if action not in self.GATED_ACTIONS:
+                return refusal
+            if bool(params.get("confirm", False)):
+                return _result(refusal, applied=False, dry_run=False, action=action)
+            return _dry_run_envelope(action, refusal, self._format_echo(action, params))
         if action not in self.GATED_ACTIONS:
             return self._read(action, params)
         confirm = bool(params.get("confirm", False))

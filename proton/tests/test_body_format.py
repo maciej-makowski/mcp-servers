@@ -63,29 +63,40 @@ def _call(action, params, confirm=True):
 
 
 @pytest.mark.parametrize(
-    "action,params,expected_tail",
+    "action,params,expected",
     [
         # send: absent and text are the plain argv, html adds --html
-        ("send", SEND, ["--body", "-"]),
-        ("send", {**SEND, "format": "text"}, ["--body", "-"]),
-        ("send", {**SEND, "format": "html"}, ["--body", "-", "--html"]),
+        ("send", SEND,
+         ["mail", "messages", "send", "--to", "x@y.z", "--subject", "Hi", "--body", "-"]),
+        ("send", {**SEND, "format": "text"},
+         ["mail", "messages", "send", "--to", "x@y.z", "--subject", "Hi", "--body", "-"]),
+        ("send", {**SEND, "format": "html"},
+         ["mail", "messages", "send", "--to", "x@y.z", "--subject", "Hi", "--body", "-",
+          "--html"]),
         # drafts_create: same shape
-        ("drafts_create", DRAFT, ["--body", "-"]),
-        ("drafts_create", {**DRAFT, "format": "text"}, ["--body", "-"]),
-        ("drafts_create", {**DRAFT, "format": "html"}, ["--body", "-", "--html"]),
+        ("drafts_create", DRAFT,
+         ["mail", "drafts", "create", "--to", "x@y.z", "--subject", "Hi", "--body", "-"]),
+        ("drafts_create", {**DRAFT, "format": "text"},
+         ["mail", "drafts", "create", "--to", "x@y.z", "--subject", "Hi", "--body", "-"]),
+        ("drafts_create", {**DRAFT, "format": "html"},
+         ["mail", "drafts", "create", "--to", "x@y.z", "--subject", "Hi", "--body", "-",
+          "--html"]),
         # reply_draft: absent carries no flag, text forces with --html=false
-        ("reply_draft", REPLY, ["--body", "-", "--", "msg_1"]),
+        ("reply_draft", REPLY,
+         ["mail", "messages", "reply", "--draft", "--body", "-", "--", "msg_1"]),
         ("reply_draft", {**REPLY, "format": "text"},
-         ["--body", "-", "--html=false", "--", "msg_1"]),
+         ["mail", "messages", "reply", "--draft", "--body", "-", "--html=false", "--",
+          "msg_1"]),
         ("reply_draft", {**REPLY, "format": "html"},
-         ["--body", "-", "--html", "--", "msg_1"]),
+         ["mail", "messages", "reply", "--draft", "--body", "-", "--html", "--", "msg_1"]),
     ],
 )
-def test_format_argv_matrix(rec, action, params, expected_tail):
+def test_format_argv_matrix(rec, action, params, expected):
+    """The exact verb argv for every action and format combination, not a
+    suffix: a stray flag anywhere in the argv fails the test."""
     rec["proc"] = _proc()
     r = _call(action, params)
-    argv = verb_argv(rec)
-    assert argv[-len(expected_tail):] == expected_tail
+    assert verb_argv(rec) == expected
     assert r["success"] is True
 
 
@@ -115,10 +126,22 @@ def test_send_format_sits_before_attachments(rec, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("value", ["markdown", "HTML", "", None, 1, ["html"], True])
 def test_bad_format_is_refused_before_the_cli(rec, value):
+    """confirm=true: the refusal carries the validation marker and applied
+    false, exactly as the neighbouring pre-run refusals on this action do."""
     r = _call("send", {**SEND, "format": value})
     assert r["success"] is False
     assert r.get("validation") is True
+    assert r["applied"] is False
     assert rec["argv"] == []
+
+
+def test_gated_refusal_without_confirm_rides_the_preview_envelope(rec):
+    """confirm=false: the same refusal arrives as the dry-run envelope, with
+    the validation marker inside the preview and applied false at the top."""
+    r = _call("send", {**SEND, "format": "markdown"}, confirm=False)
+    assert r["success"] is False and r["applied"] is False
+    assert r["dry_run"] is True and r["action"] == "send"
+    assert r["preview"]["validation"] is True and "next_step" in r
 
 
 def test_bad_format_message_carries_the_action_and_the_value(rec):
@@ -191,9 +214,10 @@ def test_no_other_tool_gains_the_parameter():
         assert "format" not in props
 
 
-def test_other_tools_reject_a_format(rec):
-    """The generic hook means any tool without FORMAT_ACTIONS leaves the
-    parameter to its own validation; the mail tool is the only opt-in."""
+def test_other_tools_do_not_opt_in():
+    """Only the mail tool declares FORMAT_ACTIONS, so the other tools neither
+    advertise the parameter nor refuse it: their params stay additionalProperties
+    and an unknown key is their business, not this hook's."""
     assert tools.MAIL_TOOL.FORMAT_ACTIONS == {"send", "drafts_create", "reply_draft"}
     for other in (
         getattr(tools, n)
@@ -201,6 +225,7 @@ def test_other_tools_reject_a_format(rec):
         if hasattr(tools, n)
     ):
         assert other.FORMAT_ACTIONS == frozenset()
+        assert other._format_error("anything", {"format": "html"}) is None
 
 
 # -- compatibility ------------------------------------------------------------
