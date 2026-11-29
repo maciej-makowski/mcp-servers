@@ -132,6 +132,7 @@ def test_bad_format_is_refused_before_the_cli(rec, value):
     assert r["success"] is False
     assert r.get("validation") is True
     assert r["applied"] is False
+    assert r["dry_run"] is False and r["action"] == "send"
     assert rec["argv"] == []
 
 
