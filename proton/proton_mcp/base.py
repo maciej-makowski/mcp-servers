@@ -95,7 +95,7 @@ def _is_validation_error(res: dict) -> bool:
     return res.get("validation") is True
 
 
-def _dry_run_envelope(action: str, preview: dict) -> dict:
+def _dry_run_envelope(action: str, preview: dict, extra: dict | None = None) -> dict:
     if _is_validation_error(preview):
         return {
             "success": False,
@@ -104,6 +104,7 @@ def _dry_run_envelope(action: str, preview: dict) -> dict:
             "action": action,
             "preview": preview,
             "next_step": VALIDATION_FAILED_NEXT_STEP,
+            **(extra or {}),
         }
     failed = not preview.get("success", False)
     return {
@@ -113,6 +114,7 @@ def _dry_run_envelope(action: str, preview: dict) -> dict:
         "action": action,
         "preview": preview,
         "next_step": DRY_RUN_FAILED_NEXT_STEP if failed else NEXT_STEP,
+        **(extra or {}),
     }
 
 
@@ -145,11 +147,25 @@ def _refs_error(refs) -> str | None:
 
 class _BaseTool:
     GATED_ACTIONS: frozenset[str] = frozenset()
+    # Actions that accept the optional ``format`` body parameter. Empty by
+    # default: a tool opts in and implements _format_error/_format_flags.
+    FORMAT_ACTIONS: frozenset[str] = frozenset()
 
     def dispatch(self, action: str, params: dict | None = None, confirm: bool | None = None) -> dict:
         params = dict(params or {})
         if confirm is not None:
             params["confirm"] = confirm
+        fmt_err = self._format_error(action, params)
+        if fmt_err:
+            # A gated action's refusal rides the same shape every other
+            # pre-run refusal on that action produces: the result envelope
+            # when the caller asked to act, the dry-run envelope otherwise.
+            refusal = self._validation_error(fmt_err)
+            if action not in self.GATED_ACTIONS:
+                return refusal
+            if bool(params.get("confirm", False)):
+                return _result(refusal, applied=False, dry_run=False, action=action)
+            return _dry_run_envelope(action, refusal, self._format_echo(action, params))
         if action not in self.GATED_ACTIONS:
             return self._read(action, params)
         confirm = bool(params.get("confirm", False))
@@ -162,7 +178,7 @@ class _BaseTool:
                 action=action,
             )
         res = self._mutate(action, params, dry_run=True)
-        return _dry_run_envelope(action, res)
+        return _dry_run_envelope(action, res, self._format_echo(action, params))
 
     # -- internals overridden per family -------------------------------------
 
@@ -171,6 +187,20 @@ class _BaseTool:
 
     def _mutate(self, action: str, params: dict, dry_run: bool = False) -> dict:  # pragma: no cover
         raise ValueError(f"unknown action {action!r} for {type(self).__name__}")
+
+    def _format_error(self, action: str, params: dict) -> str | None:
+        """Refuse a ``format`` the tool cannot honour; None means fine."""
+        return None
+
+    def _format_flags(self, action: str, params: dict) -> list[str]:
+        """The argv flags a ``format`` value implies for this action."""
+        return []
+
+    def _format_echo(self, action: str, params: dict) -> dict | None:
+        """The preview-envelope field for a format-carrying gated action."""
+        if action in self.FORMAT_ACTIONS and isinstance(params.get("format"), str):
+            return {"format": params["format"]}
+        return None
 
     # -- shared helpers -------------------------------------------------------
 

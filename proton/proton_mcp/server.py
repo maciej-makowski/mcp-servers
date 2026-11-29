@@ -118,6 +118,17 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "type": "string",
                 "description": "Body text, required, piped over stdin (send, drafts_create and reply_draft)",
             },
+            "format": {
+                "type": "string",
+                "enum": ["text", "html"],
+                "description": (
+                    "Body format: text sends the body as plain text; html sends it "
+                    "as an HTML body (the caller renders it). Applies to send, "
+                    "drafts_create and reply_draft only. Absent keeps the action's "
+                    "current shape: plain text for send and drafts_create, and the "
+                    "original message's shape for reply_draft."
+                ),
+            },
             "body_path": {
                 "type": "string",
                 "description": (
