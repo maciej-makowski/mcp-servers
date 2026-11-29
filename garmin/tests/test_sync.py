@@ -2,8 +2,10 @@
 sweep, arrival-safe paging, gap backfill, hourly tier gate, weekly verify,
 and the §7.5 acceptance test: a crashing sync task must leave the seven
 tools serving live."""
+import asyncio
 import contextlib
 import datetime as dt
+import json
 import time
 
 import pytest
@@ -432,3 +434,218 @@ def test_cadence_task_gated_by_mode(clean_state, tmp_path):
 
     asyncio.run(scenario())
     sync.reset_for_tests()
+
+
+def test_cadence_rearms_after_a_session_teardown(clean_state, tmp_path, monkeypatch):
+    """The re-arm contract at the sync module level: whatever stopped the loop,
+    a later start brings it back and the new loop actually runs. The lifespan
+    that drives it in production is covered by
+    test_session_lifespan_never_stops_the_loop and
+    test_app_lifespan_starts_sync_without_a_session.
+    """
+    store = make_store(tmp_path, anchor=DAY)
+    monkeypatch.setattr(sync, "SyncEngine",
+                        lambda st: engine(st, FakeClient(), max_calls=2))
+
+    def log_rows():
+        return store._query("SELECT ts FROM sync_log")
+
+    async def scenario():
+        readpath.reset_for_tests(store, "live_only")
+        first = sync.start_cadence_task()
+        assert first is not None
+        # a second session while the loop runs reuses it, never doubles it
+        assert sync.start_cadence_task() is first
+
+        # session teardown, exactly what the old lifespan did in its finally
+        sync.request_stop()
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        assert first.done()
+        assert sync.engine() is not None  # the engine outlives the session
+
+        # the next session must bring the loop back, and it must ACT: the
+        # re-armed loop runs its deploy backfill, which lands a sync_log row
+        before = len(log_rows())
+        second = sync.start_cadence_task()
+        assert second is not None and second is not first and not second.done()
+        status = sync.cadence_status()
+        assert status["task_alive"] is True and status["stop_requested"] is False
+        for _ in range(100):
+            if len(log_rows()) > before:
+                break
+            await asyncio.sleep(0.05)
+        assert len(log_rows()) > before, "the re-armed loop never ran"
+
+        sync.request_stop()
+        second.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await second
+
+        # engine present, loop stopped: still unhealthy, and clearly so
+        stopped = readpath.status_block()
+        assert stopped["cadence"]["engine_present"] is True
+        assert stopped["cadence"]["task_alive"] is False
+        assert "sync cadence task not running" in stopped["degraded"]
+
+    asyncio.run(scenario())
+    sync.reset_for_tests()
+    readpath.reset_for_tests(None, "off")
+
+
+def test_cadence_task_bound_to_a_closed_loop_is_replaced(clean_state, tmp_path,
+                                                         monkeypatch):
+    """A task left pending in a loop that no longer exists is neither done nor
+    cancelled: reusing it is the same silent death as the Nov 21 stall, so a
+    new loop must get a new task."""
+    store = make_store(tmp_path, anchor=DAY)
+    monkeypatch.setattr(sync, "SyncEngine",
+                        lambda st: engine(st, FakeClient(), max_calls=1))
+    readpath.reset_for_tests(store, "live_only")
+
+    def arm_on_a_fresh_loop():
+        loop = asyncio.new_event_loop()
+        try:
+            task = loop.run_until_complete(_start())
+        finally:
+            loop.close()  # never cancelled, never finished: a dead owner
+        # a task abandoned on a closed loop (the abnormal state under test):
+        # asyncio would log "Task was destroyed but it is pending" for it
+        task._log_destroy_pending = False
+        return task
+
+    async def _start():
+        return sync.start_cadence_task()
+
+    stale = arm_on_a_fresh_loop()
+    assert stale is not None and not stale.done()
+
+    async def on_the_current_loop():
+        fresh = sync.start_cadence_task()
+        assert fresh is not None and fresh is not stale
+        assert sync.cadence_status()["task_alive"] is True
+        sync.request_stop()
+        fresh.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await fresh
+
+    asyncio.run(on_the_current_loop())
+    sync.reset_for_tests()
+    readpath.reset_for_tests(None, "off")
+
+
+def test_stop_is_logged_as_a_stop_not_a_spent_budget(tmp_path, clean_state):
+    """A shutdown abort must not be recorded as "run budget spent": the
+    indistinguishable pair is what made the Nov 21 stall unreadable."""
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, fake)
+    eng.stop.set()
+    eng.run_backfill()
+    details = [row[1] for row in store._query(
+        "SELECT kind, detail FROM sync_log ORDER BY ts")]
+    assert any("stop requested" in detail for detail in details)
+    assert not any("budget spent" in detail for detail in details)
+
+
+def test_session_lifespan_never_stops_the_loop(clean_state, tmp_path, monkeypatch):
+    """The FastMCP lifespan runs once per MCP session. Leaving it must not stop
+    sync: the old finally block stopped the loop for good, which is the
+    production bug. The tick is shortened so a stop would land inside the test.
+    """
+    import server
+
+    store = make_store(tmp_path, anchor=DAY)
+    monkeypatch.setenv("GARMIN_STORE_DIR", str(store.root))
+    monkeypatch.setenv("GARMIN_STORE_MODE", "live_only")
+    monkeypatch.setattr(sync, "CADENCE_TICK_S", 0.05)
+    monkeypatch.setattr(sync, "SyncEngine",
+                        lambda st: engine(st, FakeClient(), max_calls=1))
+
+    async def scenario():
+        readpath.reset_for_tests()
+        async with server._lifespan(server.mcp):
+            first = sync._TASK
+            assert first is not None
+        # several ticks after the session ended: a stop would have landed by now
+        await asyncio.sleep(0.4)
+        assert sync.cadence_status()["stop_requested"] is False
+        assert sync.engine().stop.is_set() is False
+        assert first.done() is False
+        async with server._lifespan(server.mcp):
+            assert sync._TASK is first               # no duplicate loop
+        await asyncio.sleep(0.4)
+        assert first.done() is False
+        sync.request_stop()
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+
+    asyncio.run(scenario())
+    sync.reset_for_tests()
+    readpath.reset_for_tests(None, "off")
+
+
+def test_crashing_backfill_is_not_recorded_as_a_completed_run(tmp_path, clean_state):
+    """A pass that crashed must not look like a finished run, or the staleness
+    verdict flips to healthy on the strength of the crash itself."""
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, FakeClient(), max_calls=5)
+
+    def boom():
+        raise RuntimeError("stage exploded")
+
+    eng._stage_activities = boom  # the crash lands inside the pass
+    eng.run_backfill()
+    assert eng.state["last_error"] is not None
+    assert eng.state["runs"]["last_run"] is None  # no phantom completion
+
+
+def test_app_lifespan_starts_sync_without_a_session(clean_state, tmp_path,
+                                                    monkeypatch):
+    """The deploy backfill must not wait for a client: the cadence starts at
+    ASGI startup, and only a process-level teardown stops it."""
+    import server
+
+    store = make_store(tmp_path, anchor=DAY)
+    monkeypatch.setenv("MCP_BEARER", "x")
+    monkeypatch.setenv("MCP_PORT", "8017")
+    monkeypatch.setenv("GARMIN_STORE_DIR", str(store.root))
+    monkeypatch.setenv("GARMIN_STORE_MODE", "live_only")
+    monkeypatch.setattr(sync, "SyncEngine",
+                        lambda st: engine(st, FakeClient(), max_calls=1))
+    monkeypatch.setattr(sync, "CADENCE_TICK_S", 0.05)
+    app = server._http_app().app  # the inner Starlette app (auth is separate)
+
+    async def scenario():
+        readpath.reset_for_tests()
+        assert sync._TASK is None
+        async with app.router.lifespan_context(app):
+            task = sync._TASK
+            assert task is not None and not task.done()  # no session needed
+            await asyncio.sleep(0.3)
+            assert task.done() is False                  # and it keeps running
+        sync.request_stop()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+    sync.reset_for_tests()
+    readpath.reset_for_tests(None, "off")
+
+
+def test_heartbeat_is_written_and_persisted(tmp_path, clean_state):
+    """Liveness must survive the process: the heartbeat lands in
+    sync-state.json so a frozen file reads as unhealthy from outside."""
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, fake, max_calls=2)
+    assert eng.state["heartbeat"]["tick_at"] is None
+    eng.run_backfill()
+    heartbeat = eng.state["heartbeat"]
+    assert heartbeat["phase"] == "idle" and heartbeat["tick_at"] is not None
+    on_disk = json.loads((store.root / "state" / "sync-state.json").read_text())
+    assert on_disk["heartbeat"]["tick_at"] == heartbeat["tick_at"]

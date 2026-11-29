@@ -31,12 +31,14 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from garmin_mcp import families
 
 STORE_SCHEMA_VERSION = "1"
+_TEMP_SWEPT_DIRS: set[str] = set()   # directories already swept for stale temps
 
 _DATE_KEYS = ("calendarDate", "calendar_date", "date", "startDate", "start_date")
 
@@ -199,7 +201,11 @@ class Store:
     # -- atomic file io ----------------------------------------------------
 
     def _write_atomic(self, path: Path, payload: bytes) -> None:
-        tmp = path.with_name(path.name + ".tmp")
+        # Unique temp name: the sync engine writes state from two threads and
+        # a second writer must never truncate or replace another's temp file
+        # (the old fixed "<name>.tmp" made concurrent writers corrupt).
+        tmp = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             with open(tmp, "wb") as fh:
@@ -208,12 +214,38 @@ class Store:
                 os.fsync(fh.fileno())
             os.replace(tmp, path)  # atomic on POSIX: readers see old or new
             self._fsync_dir(path.parent)
+            self._reap_stale_temps(path)
         except OSError as exc:
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
             raise StoreError(f"store write failed for {path}: {exc}") from exc
+
+    @staticmethod
+    def _reap_stale_temps(path: Path) -> None:
+        """Drop leftovers from a killed writer, once per directory.
+
+        Temp names are unique per pid and thread, so the next write no longer
+        reclaims them; a SIGKILL mid-write would leave one behind forever.
+        The sweep is directory-wide (a chunk or an activity file may never be
+        rewritten) and runs once per process. Only temps an hour old go, so a
+        live writer's file is never touched.
+        """
+        directory = str(path.parent)
+        if directory in _TEMP_SWEPT_DIRS:
+            return
+        cutoff = time.time() - 3600
+        try:
+            for leftover in path.parent.glob("*.tmp"):
+                try:
+                    if leftover.stat().st_mtime < cutoff:
+                        leftover.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            return  # retry on a later write
+        _TEMP_SWEPT_DIRS.add(directory)
 
     @staticmethod
     def _fsync_dir(path: Path) -> None:

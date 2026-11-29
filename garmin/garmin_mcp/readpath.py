@@ -48,6 +48,7 @@ STORE_MODE_ENV = "GARMIN_STORE_MODE"
 TTL_SECONDS = 600                # the existing TTL-cache window (§3.5)
 PUBLISH_LAG_SECONDS = 6 * 3600   # secondhand constant, pending phase-5 (§5.2)
 STATUS_STALE_HOURS = 30          # off_host staleness alarm window (§5.3/§6.1)
+NIGHTLY_STALE_SECONDS = 26 * 3600  # a live sync completes a run every night
 
 MODE_OFF = "off"
 MODE_LIVE_ONLY = "live_only"
@@ -58,25 +59,35 @@ _LOCK = threading.Lock()
 _STORE: Store | None = None
 _MODE: str | None = None  # None = not configured yet (lazy init)
 _DEGRADED: str | None = None
+_INITIALISED = False     # resolved from env once per process (sessions re-enter)
 
 
 def init_from_env(environ: dict[str, str] | None = None) -> None:
-    """Resolve (store, mode) from env once (server startup; tests call reset)."""
-    global _STORE, _MODE, _DEGRADED
+    """Resolve (store, mode) from env once per process (tests call reset).
+
+    Idempotent: the server's per-session lifespan calls this on every MCP
+    session, and re-resolving would swap the store object out from under the
+    sync engine (which holds the one it was constructed with).
+    """
+    global _STORE, _MODE, _DEGRADED, _INITIALISED
     env = environ if environ is not None else os.environ
     root = (env.get(STORE_DIR_ENV) or "").strip()
     mode = (env.get(STORE_MODE_ENV) or "").strip().lower()
     with _LOCK:
+        if _INITIALISED:
+            return
         _DEGRADED = None
         if not root or mode == MODE_OFF:
             _STORE = None
             _MODE = MODE_OFF
+            _INITIALISED = True
             return
         if mode not in (MODE_LIVE_ONLY, MODE_READ_THROUGH):
             if mode:
                 log.warning("invalid %s=%r; treating as off", STORE_MODE_ENV, mode)
             _STORE = None
             _MODE = MODE_OFF
+            _INITIALISED = True
             return
         store = Store(root)
         try:
@@ -86,9 +97,10 @@ def init_from_env(environ: dict[str, str] | None = None) -> None:
             _STORE = None
             _MODE = MODE_OFF
             _DEGRADED = str(exc)
+            _INITIALISED = True
             return
-        _STORE = store
-        _MODE = mode
+        resolved_mode = mode
+        degraded = None
         if mode == MODE_READ_THROUGH:
             try:
                 check_read_through_ready(store)
@@ -96,16 +108,23 @@ def init_from_env(environ: dict[str, str] | None = None) -> None:
                 # §5.1: read_through rejected at startup unless init checks
                 # pass — the store is mounted for the sync, reads stay live.
                 log.error("read_through rejected (%s); serving live_only", exc)
-                _MODE = MODE_LIVE_ONLY
-                _DEGRADED = f"init checks failed: {exc}"
+                resolved_mode = MODE_LIVE_ONLY
+                degraded = f"init checks failed: {exc}"
+        # publish only once the store is known good: a half-set module state
+        # would leave read_through() true over an unverified store
+        _STORE = store
+        _MODE = resolved_mode
+        _DEGRADED = degraded
+        _INITIALISED = True
 
 
 def reset_for_tests(store: Store | None = None, mode: str | None = None) -> None:
-    global _STORE, _MODE, _DEGRADED
+    global _STORE, _MODE, _DEGRADED, _INITIALISED
     with _LOCK:
         _STORE = store
         _MODE = mode
         _DEGRADED = None
+        _INITIALISED = False
 
 
 def store() -> Store | None:
@@ -600,7 +619,9 @@ def status_block(now: dt.datetime | None = None) -> dict[str, Any] | None:
     if s is None:
         if current_mode == MODE_OFF and not _DEGRADED:
             return None
-        return {"enabled": False, "mode": MODE_OFF}
+        reasons = [_DEGRADED or "store not configured"]
+        return {"enabled": False, "mode": MODE_OFF,
+                "degraded": "; ".join(reasons), "degraded_reasons": reasons}
     block: dict[str, Any] = {"enabled": True, "mode": current_mode}
     try:
         activities, zips = s.counts()
@@ -620,20 +641,42 @@ def status_block(now: dt.datetime | None = None) -> dict[str, Any] | None:
         from garmin_mcp import sync as sync_mod
 
         engine = sync_mod.engine()
+        state = _sync_state(s)
         if engine is not None:
             block["backfill"] = engine.backfill_progress()
             block["circuits"] = engine.open_circuits()
         else:
-            state = _sync_state(s)
             block["backfill"] = _backfill_from_state(state)
             block["circuits"] = _circuits_from_state(state)
-        block["degraded"] = _DEGRADED
-        block["last_error"] = (_sync_state(s).get("last_error")
+        backfill_state = ((engine.state.get("backfill") if engine is not None
+                           else state.get("backfill")) or {})
+        cadence = _cadence_liveness(sync_mod, state, now)
+        block["cadence"] = cadence
+        in_flight = bool(engine is not None and engine.run_lock.locked())
+        liveness = _backfill_liveness(backfill_state,
+                                      engine.state if engine is not None else state,
+                                      cadence, in_flight, now,
+                                      sync_mod.HEARTBEAT_STALE_SECONDS)
+        block["backfill"].update(liveness)
+        reasons = _degraded_reasons(engine, cadence, liveness,
+                                    sync_mod.HEARTBEAT_STALE_SECONDS)
+        block["degraded"] = "; ".join(reasons) or None
+        block["degraded_reasons"] = reasons
+        block["last_error"] = (state.get("last_error")
                                if engine is None else engine.state.get("last_error"))
     except StoreError as exc:
         # §5.3: when index.db itself is unreadable, render degraded with no
         # counts; reads fall back live per §5.2.
         block["degraded"] = "index unreadable"
+        block["degraded_reasons"] = [f"index unreadable: {exc}"]
+        block["last_error"] = str(exc)
+    except (TypeError, AttributeError, ValueError) as exc:
+        # a bug in the assembly or a malformed state file must degrade the
+        # block, never fail the tool; keep whatever was already gathered
+        log.exception("garmin status block assembly failed")
+        reason = f"status incomplete: {exc}"
+        block["degraded_reasons"] = [*(block.get("degraded_reasons") or []), reason]
+        block["degraded"] = "; ".join(block["degraded_reasons"])
         block["last_error"] = str(exc)
     block["off_host"] = _off_host(s, now)
     return block
@@ -651,7 +694,130 @@ def _sync_state(s: Store) -> dict[str, Any]:
         return {}
 
 
-def _backfill_from_state(state: dict[str, Any]) -> dict[str, str]:
+def _cadence_liveness(sync_mod, state: dict[str, Any],
+                      now: dt.datetime | None = None) -> dict[str, Any]:
+    """The in-process cadence status, with the on-disk heartbeat folded in.
+
+    api_status is answered by the process that owns the engine, so
+    engine_present / task_alive are direct facts about the loop; the
+    heartbeat gives the same verdict from the outside (a human or a script
+    reading sync-state.json). Either alone used to render a dead loop
+    exactly like an idle one.
+    """
+    cadence = dict(sync_mod.cadence_status())
+    heartbeat = cadence.get("heartbeat") or (state.get("heartbeat") or {})
+    tick = parse_ts(heartbeat.get("tick_at"))
+    age = cadence.get("heartbeat_age_s")
+    if tick is not None and now is not None:
+        # an injected clock must govern the whole block, not just off_host
+        age = max(0, int((now - tick).total_seconds()))
+    elif age is None and tick is not None:
+        current = dt.datetime.now(dt.timezone.utc)
+        age = max(0, int((current - tick).total_seconds()))
+    cadence["heartbeat"] = heartbeat or None
+    cadence["heartbeat_age_s"] = age
+    return cadence
+
+
+def _age_seconds(stamp: Any, now: dt.datetime | None = None) -> int | None:
+    parsed = parse_ts(stamp)
+    if parsed is None:
+        return None
+    current = now or dt.datetime.now(dt.timezone.utc)
+    return max(0, int((current - parsed).total_seconds()))
+
+
+def _cadence_stale(cadence: dict[str, Any], stale_seconds: int) -> bool:
+    """A frozen or never-written heartbeat is not evidence of health."""
+    age = cadence.get("heartbeat_age_s")
+    return age is None or age > stale_seconds
+
+
+def _backfill_liveness(backfill_state: dict[str, Any], run_state: dict[str, Any],
+                       cadence: dict[str, Any], in_flight: bool,
+                       now: dt.datetime | None, stale_seconds: int) -> dict[str, Any]:
+    """Is the backfill actually moving?
+
+    Three different facts decide it, and the old status conflated them: the
+    loop being alive (heartbeat), a fire being in flight right now, and real
+    progress (a unit that landed). Progress drives the verdict, so a run that
+    holds the lock while its thread is wedged still reads stale once
+    ``last_unit_at`` stops moving.
+    """
+    progress_at = backfill_state.get("last_unit_at")
+    runs = run_state.get("runs") if isinstance(run_state.get("runs"), dict) else {}
+    last_run = runs.get("last_run") if isinstance(runs.get("last_run"), dict) else {}
+    last_nightly = (runs.get("last_nightly")
+                    if isinstance(runs.get("last_nightly"), dict) else {})
+    sync_unit_at = runs.get("last_unit_at")
+    started_at = runs.get("started_at")
+    last_run_at = last_run.get("ended_at") or last_nightly.get("started_at")
+    progress_age = _age_seconds(progress_at, now)
+    sync_age = _age_seconds(sync_unit_at, now)
+    started_age = _age_seconds(started_at, now)
+    run_age = _age_seconds(last_run_at, now)
+    window = max(stale_seconds, NIGHTLY_STALE_SECONDS)
+    if _cadence_stale(cadence, stale_seconds):
+        stale, reason = True, "sync loop is not running"
+    elif in_flight:
+        # a live fire is healthy while it is doing work: a unit, a run, or
+        # the fire's own start within the window. A run that holds the lock
+        # with nothing landing for an hour is wedged.
+        ages = [age for age in (progress_age, sync_age, started_age)
+                if age is not None]
+        activity_age = min(ages) if ages else None
+        stale = activity_age is None or activity_age > stale_seconds
+        if not stale:
+            reason = None
+        elif progress_at is None and sync_unit_at is None:
+            reason = "no unit has landed yet for the running fire"
+        else:
+            reason = f"no sync advance since {sync_unit_at or progress_at}"
+    else:
+        fresh = any(age is not None and age <= window
+                    for age in (progress_age, sync_age, run_age))
+        stale = not fresh
+        if not stale:
+            reason = None
+        elif last_run_at is None and progress_at is None and sync_unit_at is None:
+            reason = "no sync activity recorded yet"
+        else:
+            reason = f"no sync advance since {sync_unit_at or progress_at or last_run_at}"
+    return {
+        "in_flight": in_flight,
+        "last_progress_at": progress_at,
+        "progress_age_s": progress_age,
+        "sync_last_progress_at": sync_unit_at,
+        "last_run_at": last_run_at,
+        "stale": stale,
+        "stale_reason": reason,
+    }
+
+
+def _degraded_reasons(engine, cadence: dict[str, Any],
+                      liveness: dict[str, Any], stale_seconds: int) -> list[str]:
+    """§5.1/§4.1: every reason the store block cannot be trusted."""
+    reasons: list[str] = []
+    if _DEGRADED:
+        reasons.append(_DEGRADED)
+    if engine is None:
+        reasons.append("sync engine absent in this process (cadence never started)")
+    elif not cadence.get("task_alive"):
+        reasons.append("sync cadence task not running (sync is stopped)")
+    heartbeat = cadence.get("heartbeat") or {}
+    if _cadence_stale(cadence, stale_seconds):
+        if heartbeat.get("tick_at"):
+            reasons.append(f"sync heartbeat stale since {heartbeat['tick_at']}")
+        else:
+            reasons.append("sync heartbeat never written")
+    if liveness.get("stale") and liveness.get("stale_reason"):
+        stale_reason = f"backfill stale: {liveness['stale_reason']}"
+        if stale_reason not in reasons:
+            reasons.append(stale_reason)
+    return reasons
+
+
+def _backfill_from_state(state: dict[str, Any]) -> dict[str, Any]:
     backfill = state.get("backfill") or {}
     stages = len(backfill.get("stages_complete", []) or [])
     return {"state": str(backfill.get("state", "unknown")),
