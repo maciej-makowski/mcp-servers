@@ -337,12 +337,53 @@ def _drafts_body_chain(action: str, params: dict) -> tuple[str | None, str | Non
     return text, None
 
 
+MAIL_FORMAT_ACTIONS = frozenset({"send", "drafts_create", "reply_draft"})
+FORMAT_VALUES = ("text", "html")
+
+
 class MailTool(_BaseTool):
     """Actions on `proton mail`."""
 
     GATED_ACTIONS = frozenset(
         {"send", "move", "label", "unlabel", "mark", "trash", "drafts_send"}
     )
+    FORMAT_ACTIONS = MAIL_FORMAT_ACTIONS
+
+    def _format_error(self, action: str, params: dict) -> str | None:
+        """Validate the optional body ``format`` before anything runs.
+
+        Scope first (a format on another action is a caller mistake, not a
+        no-op), then the type, then the value. The messages carry the action
+        prefix the neighbouring shape checks use.
+        """
+        if "format" not in params:
+            return None
+        if action not in self.FORMAT_ACTIONS:
+            return f"{action}: 'format' does not apply to this action"
+        value = params["format"]
+        if not isinstance(value, str):
+            return (
+                f"{action}: 'format' must be 'text' or 'html', "
+                f"got {type(value).__name__}"
+            )
+        if value not in FORMAT_VALUES:
+            return f"{action}: 'format' must be 'text' or 'html', got {value!r}"
+        return None
+
+    def _format_flags(self, action: str, params: dict) -> list[str]:
+        """The flags a validated ``format`` implies.
+
+        ``html`` is ``--html`` everywhere. ``text`` is the CLI's default for
+        send and drafts create, so it needs nothing; a reply inherits the
+        original's shape unless the flag is passed explicitly, so ``text``
+        there has to force it with ``--html=false``.
+        """
+        value = params.get("format")
+        if value == "html":
+            return ["--html"]
+        if value == "text" and action == "reply_draft":
+            return ["--html=false"]
+        return []
 
     def _read(self, action: str, params: dict) -> dict:
         if action == "status":
@@ -453,6 +494,7 @@ class MailTool(_BaseTool):
                 "mail", "drafts", "create",
                 "--to", str(to), "--subject", str(subject), "--body", "-",
             ]
+            args += self._format_flags(action, params)
             return self._run(args, stdin_text=stdin_text)
         if action == "reply_draft":
             # Message-level reply saved as a draft: the id check first, then
@@ -470,6 +512,7 @@ class MailTool(_BaseTool):
             if err:
                 return self._validation_error(err)
             args = ["mail", "messages", "reply", "--draft", "--body", "-"]
+            args += self._format_flags(action, params)
             if params.get("everyone"):
                 args.append("--everyone")
             # The ref comes last: flags first, then `--`, then positionals.
@@ -608,6 +651,7 @@ class MailTool(_BaseTool):
                 "mail", "messages", "send",
                 "--to", str(to), "--subject", str(subject), "--body", "-",
             ]
+            args += self._format_flags(action, params)
             args += [f"--attach={p}" for p in paths]
             return self._run(args, dry_run=dry_run, stdin_text=body, timeout=timeout)
 

@@ -66,6 +66,8 @@ Log in once, user-only (never automate this — password + 2FA):
 
 Every call takes `{"action": ..., "params": {...}}`. `download` is a read but writes locally — only into a caller-named `dest_dir`. Mail `send` accepts an optional `attach` list of paths staged under `/srv/mcp_files/send` at 0644, each named as the attachment should read: every path must resolve under the send dir and exist as a regular file, the total attachment bytes across one call are capped at 200 MiB, and anything outside the send dir is refused before the CLI runs.
 
+Body format: `send`, `drafts_create` and `reply_draft` accept an optional `format` of `text` or `html`. `text` sends a plain-text body; `html` sends the body as HTML and passes the CLI's `--html`, so the caller renders the markup (the wrapper never converts or sanitises it). Absent keeps the action's present behaviour: plain text for send and drafts create, and the original message's shape for a reply, which is why `format: text` on `reply_draft` passes `--html=false` rather than relying on a default. Any other value, or a `format` on a different action, is refused before the CLI runs.
+
 Draft workflow: `drafts_create` or `reply_draft` writes a draft (the body rides inline as `body`, or spool-staged as a `body_path` under `/srv/mcp_files/send`, which goes through the same containment gate and 200 MiB cap as the attach list, read by the wrapper and piped over stdin), `drafts_list` and `drafts_get` review the draft as stored, and the gated `drafts_send` delivers it after the confirm gate. `drafts_send`'s dry-run preview already names the draft's own id, so the preview is a concrete address confirmation before approval.
 
 ### Photos (`proton_photos`)
