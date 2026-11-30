@@ -17,6 +17,11 @@ DEFAULT_BULK_LIMIT = 150
 
 NEXT_STEP = "Nothing changed. Ask user to approve, then call again with confirm=true."
 
+# Short-circuit wording for an idempotent action that found the target already
+# there (drive create, design §3.3 step 3): the normal approval wording would
+# invite a confirm call that changes nothing.
+ALREADY_EXISTS_NEXT_STEP = "Nothing changed: the folder already exists."
+
 # Dry-run argv check: the LAST_ARGV check is post-hoc -- it reads the runner's
 # recorded argv *after* subprocess.run has returned, never during. A
 # single-loop (non-threaded) MCP server therefore never races on it; if the
@@ -107,15 +112,25 @@ def _dry_run_envelope(action: str, preview: dict, extra: dict | None = None) -> 
             **(extra or {}),
         }
     failed = not preview.get("success", False)
-    return {
+    already_exists = bool(preview.get("already_exists"))
+    out = {
         "success": preview.get("success", False),
         "applied": False,
         "dry_run": True,
         "action": action,
         "preview": preview,
-        "next_step": DRY_RUN_FAILED_NEXT_STEP if failed else NEXT_STEP,
-        **(extra or {}),
+        "next_step": (
+            DRY_RUN_FAILED_NEXT_STEP
+            if failed
+            else (ALREADY_EXISTS_NEXT_STEP if already_exists else NEXT_STEP)
+        ),
     }
+    if already_exists:
+        # An idempotent short-circuit is a successful dry run, but it is not
+        # an approval prompt: nothing would change on a confirm call.
+        out["already_exists"] = True
+    out.update(extra or {})
+    return out
 
 
 def _affected_count(data) -> int | None:
@@ -173,7 +188,11 @@ class _BaseTool:
             res = self._mutate(action, params)
             return _result(
                 res,
-                applied=res.get("success", False),
+                # A tool may answer applied: false on a successful
+                # short-circuit (drive create's already-exists path, design
+                # §3.3 step 4); success alone would claim a change that never
+                # happened.
+                applied=res.get("applied", res.get("success", False)),
                 dry_run=False,
                 action=action,
             )
@@ -210,14 +229,21 @@ class _BaseTool:
         dry_run: bool = False,
         stdin_text: str | None = None,
         timeout: int | None = None,
+        extra_flags: list[str] | None = None,
     ) -> dict:
         # Optional timeout seam: forward a non-default budget to the runner
         # (long-running download actions pass timeout=300); when absent, keep
         # the runner's own 60 s default intact for every existing caller.
-        if timeout is None:
-            res = runner.run(args, stdin_text=stdin_text, dry_run=dry_run)
-        else:
-            res = runner.run(args, stdin_text=stdin_text, dry_run=dry_run, timeout=timeout)
+        #
+        # `extra_flags` is the same kind of seam for a global flag an action
+        # needs (mailbox_delete's --yes on the real run only, design §3.4);
+        # absent, the runner's argv layout is unchanged.
+        kwargs: dict = {"stdin_text": stdin_text, "dry_run": dry_run}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        if extra_flags is not None:
+            kwargs["extra_flags"] = extra_flags
+        res = runner.run(args, **kwargs)
         # Dry-run argv check: the runner prepends its persistent global flags
         # before the verb argv (--output json --no-input, plus --dry-run for
         # gated calls), so assert that prepended region as a whole prefix — a

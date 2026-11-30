@@ -149,3 +149,45 @@ def test_missing_binary_error(monkeypatch, recorder):
     r = runner.run(["version"])
     assert r["success"] is False
     assert BIN in r["error"]
+
+
+# --- extra global flags (design §3.4) ----------------------------------------
+
+def test_extra_flags_join_the_prepended_region(recorder):
+    """A root-persistent flag an action needs (--yes) rides the leading region
+    after --dry-run, before the verb argv; the dry-run prefix stays intact."""
+    recorder["proc"] = make_proc()
+    runner.run(["mail", "settings", "folders", "delete", "--", "f1"],
+               dry_run=True, extra_flags=["--yes"])
+    args = recorder["args"]
+    assert args[:4] == [BIN, "--output", "json", "--no-input"]
+    assert args[4:7] == ["--dry-run", "--yes", "mail"]
+    assert args[7:] == ["settings", "folders", "delete", "--", "f1"]
+
+
+def test_extra_flags_without_dry_run(recorder):
+    recorder["proc"] = make_proc()
+    runner.run(["mail", "settings", "folders", "delete", "--", "f1"],
+               extra_flags=["--yes"])
+    args = recorder["args"]
+    assert args[:5] == [BIN, "--output", "json", "--no-input", "--yes"]
+    assert args[5:] == ["mail", "settings", "folders", "delete", "--", "f1"]
+    assert "--dry-run" not in args
+
+
+def test_absent_extra_flags_leave_argv_unchanged(recorder):
+    recorder["proc"] = make_proc()
+    runner.run(["mail", "messages", "list"])
+    assert recorder["args"] == [BIN, "--output", "json", "--no-input",
+                               "mail", "messages", "list"]
+
+    runner.run(["mail", "messages", "trash"], dry_run=True)
+    assert recorder["args"] == [BIN, "--output", "json", "--no-input",
+                               "--dry-run", "mail", "messages", "trash"]
+
+
+def test_empty_extra_flags_leave_argv_unchanged(recorder):
+    recorder["proc"] = make_proc()
+    runner.run(["mail", "messages", "list"], extra_flags=[])
+    assert recorder["args"] == [BIN, "--output", "json", "--no-input",
+                               "mail", "messages", "list"]

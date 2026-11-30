@@ -1,16 +1,17 @@
 """Subprocess runner for the proton-cli binary.
 
-Every invocation: run `proton --output json --no-input [<--dry-run>] <args...>`
-— the persistent global flags are PREPENDED before the verb argv, never
-appended after it. They are registered on the CLI root's PersistentFlags()
-(root.TraverseChildren parses pre-subcommand placement), so prepending is
-valid; and it keeps the CLI's leading-dash-id protection intact: with flags
-appended last, a leading-dash positional would trigger the CLI's `--` insertion
-and demote those trailing flags to positional arguments; the resulting refusal
-then depended on the verb's arity (argument-count on fixed-arity verbs, a
-kit.Select hard-refusal on variadic gated verbs) for ~1 in 64 Base64URL ids
-that start with `-`; only if every demoted token also resolved as a real ref
-name could a dropped --dry-run have let a real run proceed. Pipe stdin text
+Every invocation: run `proton --output json --no-input [<--dry-run>] [<extra
+global flags>] <args...>` — the persistent global flags are PREPENDED before
+the verb argv, never appended after it. They are registered on the CLI root's
+PersistentFlags() (root.TraverseChildren parses pre-subcommand placement), so
+prepending is valid; and it keeps the CLI's leading-dash-id protection intact:
+with flags appended last, a leading-dash positional would trigger the CLI's
+`--` insertion and demote those trailing flags to positional arguments; the
+resulting refusal then depended on the verb's arity (argument-count on
+fixed-arity verbs, a kit.Select hard-refusal on variadic gated verbs) for ~1
+in 64 Base64URL ids that start with `-`; only if every demoted token also
+resolved as a real ref name could a dropped --dry-run have let a real run
+proceed. Pipe stdin text
 over stdin (never argv), parse stdout as JSON (fallback: raw text) and map the
 CLI's exit codes to a structured result dict.
 """
@@ -85,12 +86,19 @@ def run(
     stdin_text: str | None = None,
     timeout: int | None = None,
     dry_run: bool = False,
+    extra_flags: list[str] | None = None,
 ) -> dict:
     """Run proton-cli with args, return a structured result dict.
 
     The subprocess timeout resolves at call time: an explicit `timeout`
     argument wins, then the PROTON_CLI_TIMEOUT env var (integer seconds),
     then the 60 s default — byte-identical behavior when neither is set.
+
+    `extra_flags` joins the prepended global region, after `--dry-run` when
+    previewing (design §3.4): the flags are root-persistent and the CLI
+    parses each level's flags while walking to the command, so either
+    placement parses; keeping them in the leading region leaves the verb
+    argv one shape and the dry-run prefix assertion one exact prefix.
     """
     if not PROTON_BIN.exists():
         return _result(
@@ -107,6 +115,8 @@ def run(
     argv = [str(PROTON_BIN), "--output", "json", "--no-input"]
     if dry_run:
         argv.append("--dry-run")
+    if extra_flags:
+        argv += [str(f) for f in extra_flags]
     argv += list(args)
 
     global LAST_ARGV
