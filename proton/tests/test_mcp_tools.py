@@ -22,18 +22,22 @@ def test_four_tools_registered():
 def test_action_enums_mirror_tool_layer():
     mail = srv.INPUT_SCHEMAS["proton_mail"]["properties"]["action"]["enum"]
     assert set(mail) == {"status", "list", "search", "get",
+                         "mailboxes_list",
                          "attachments_list", "attachments_download",
                          "conversation_attachments_list",
                          "conversation_attachments_download",
                          "drafts_list", "drafts_get", "drafts_create",
                          "reply_draft",
                          "send", "move", "label", "unlabel", "mark", "trash",
-                         "drafts_send"}
+                         "drafts_send",
+                         "mailbox_create", "mailbox_update", "mailbox_delete",
+                         "mailbox_reorder"}
     cal = srv.INPUT_SCHEMAS["proton_calendar"]["properties"]["action"]["enum"]
     assert set(cal) == {"calendars", "events_list", "events_get",
                         "events_create", "events_delete"}
     drv = srv.INPUT_SCHEMAS["proton_drive"]["properties"]["action"]["enum"]
-    assert set(drv) == {"list", "get", "download", "upload", "trash"}
+    assert set(drv) == {"list", "get", "download", "upload", "trash",
+                        "create", "move", "copy", "rename"}
     ph = srv.INPUT_SCHEMAS["proton_photos"]["properties"]["action"]["enum"]
     assert set(ph) == {"list", "albums", "download", "trash", "delete",
                        "favorite", "unfavorite"}
@@ -291,13 +295,16 @@ def test_proton_mail_schema_send_attach_param():
     subject; this test keeps pinning the send-side set as a whole)."""
     mail = srv.INPUT_SCHEMAS["proton_mail"]["properties"]["action"]["enum"]
     assert set(mail) == {"status", "list", "search", "get",
+                         "mailboxes_list",
                          "attachments_list", "attachments_download",
                          "conversation_attachments_list",
                          "conversation_attachments_download",
                          "drafts_list", "drafts_get", "drafts_create",
                          "reply_draft",
                          "send", "move", "label", "unlabel", "mark", "trash",
-                         "drafts_send"}
+                         "drafts_send",
+                         "mailbox_create", "mailbox_update", "mailbox_delete",
+                         "mailbox_reorder"}
     props = srv.INPUT_SCHEMAS["proton_mail"]["properties"]["params"]["properties"]
     attach = props["attach"]
     assert attach["type"] == "array"
@@ -373,3 +380,147 @@ def test_schema_string_updates_ridden():
     assert props["body"]["description"] == (
         "Body text, required, piped over stdin (send, drafts_create and reply_draft)"
     )
+
+
+# --- folder management: schema and dispatch (design §3) -----------------------
+
+
+def test_proton_mail_schema_carries_mailbox_actions_and_params():
+    """Nine new actions: mailboxes_list is a read, the four mailbox_* actions
+    are gated; the params carry the new keys with their types."""
+    spec = srv.TOOL_SPECS["proton_mail"]
+    schema = srv.INPUT_SCHEMAS["proton_mail"]
+    enum = schema["properties"]["action"]["enum"]
+    assert "mailboxes_list" in spec["reads"]
+    for action in ("mailboxes_list", "mailbox_create", "mailbox_update",
+                   "mailbox_delete", "mailbox_reorder"):
+        assert action in enum, action
+    gated = set(spec["gated"])
+    assert {"mailbox_create", "mailbox_update", "mailbox_delete",
+            "mailbox_reorder"} <= gated
+    assert "mailboxes_list" not in gated
+
+    props = schema["properties"]["params"]["properties"]
+    for key, typ in (
+        ("kind", "string"), ("name", "string"), ("color", "string"),
+        ("parent", "string"), ("notify", "boolean"), ("ref", "string"),
+        ("refs", "array"), ("alphabetical", "boolean"),
+    ):
+        assert props[key]["type"] == typ, key
+    assert props["kind"]["enum"] == ["folder", "label"]
+    for needle in ("mailboxes_list", "mailbox_create", "mailbox_update",
+                   "mailbox_delete", "mailbox_reorder"):
+        assert needle in spec["description"], needle
+
+
+def test_proton_drive_schema_carries_folder_actions_and_params():
+    spec = srv.TOOL_SPECS["proton_drive"]
+    schema = srv.INPUT_SCHEMAS["proton_drive"]
+    enum = schema["properties"]["action"]["enum"]
+    for action in ("create", "move", "copy", "rename"):
+        assert action in enum, action
+        assert action in set(spec["gated"]), action
+    props = schema["properties"]["params"]["properties"]
+    for key, typ in (
+        ("path", "string"), ("paths", "array"), ("filter", "object"),
+        ("into", "string"), ("name", "string"),
+    ):
+        assert props[key]["type"] == typ, key
+    drv_filter = props["filter"]
+    assert drv_filter["additionalProperties"] is False
+    assert set(drv_filter["properties"]) == {
+        "keyword", "pattern", "larger_than", "smaller_than", "older_than",
+        "newer_than", "scope", "recursive", "all", "limit",
+    }
+    assert drv_filter["properties"]["recursive"]["type"] == "boolean"
+    assert drv_filter["properties"]["all"]["type"] == "boolean"
+    assert drv_filter["properties"]["limit"]["type"] == "integer"
+    for needle in ("create", "move", "copy", "rename", "already_exists"):
+        assert needle in spec["description"], needle
+    # The drive filter is the drive schema's own object, not the mail filter.
+    assert "folder" not in drv_filter["properties"]
+
+
+def _queue_run(monkeypatch, procs):
+    """Queue one canned subprocess result per call; returns the argv list."""
+    queue = list(procs)
+    seen: list = []
+
+    def fake_run(args, input=None, **kw):
+        seen.append(list(args))
+        if queue:
+            return queue.pop(0)
+        return SimpleNamespace(stdout=b"{}", stderr=b"", returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return seen
+
+
+def _proc(payload: dict, code: int = 0):
+    return SimpleNamespace(stdout=json.dumps(payload).encode(), stderr=b"",
+                           returncode=code)
+
+
+def test_drive_create_already_exists_through_dispatch(rec, monkeypatch):
+    """The preview envelope carries already_exists and its own next_step; the
+    real run reports applied: false with the folder's id (design §3.3/§3.4)."""
+    seen = _queue_run(monkeypatch, [_proc({"type": "folder", "link_id": "L1"})])
+    preview = asyncio.run(
+        srv.call_tool_impl("proton_drive", {"action": "create",
+                                            "params": {"path": "/A/B"}})
+    )
+    assert len(seen) == 1  # one get, the create never ran
+    assert preview["success"] is True
+    assert preview["applied"] is False
+    assert preview["dry_run"] is True
+    assert preview["already_exists"] is True
+    assert preview["next_step"] == "Nothing changed: the folder already exists."
+    assert preview["preview"]["data"]["count"] == 0
+    assert preview["preview"]["data"]["dry_run"] is True
+
+    seen = _queue_run(monkeypatch, [_proc({"type": "folder", "link_id": "L1"})])
+    real = asyncio.run(
+        srv.call_tool_impl("proton_drive", {"action": "create",
+                                            "params": {"path": "/A/B"},
+                                            "confirm": True})
+    )
+    assert len(seen) == 1
+    assert real["success"] is True
+    assert real["applied"] is False
+    assert real["dry_run"] is False
+    assert real["already_exists"] is True
+    assert real["ids"] == ["L1"]
+    assert real["data"]["action"] == "created"
+
+
+def test_mailbox_delete_through_dispatch(rec, monkeypatch):
+    """The four-step flow at the MCP boundary: preview (with the list read and
+    --dry-run), then the real run with --yes and no --dry-run."""
+    rows = {"folders": [{"id": "f1", "name": "Archive", "color": "#8080FF",
+                         "path": "Archive"}], "count": 1}
+    seen = _queue_run(monkeypatch, [_proc(rows), _proc({"action": "deleted",
+                                                        "count": 1, "ids": ["f1"]})])
+    preview = asyncio.run(
+        srv.call_tool_impl("proton_mail", {"action": "mailbox_delete",
+                                           "params": {"kind": "folder",
+                                                      "ref": "Archive"}})
+    )
+    assert seen[0][4:] == ["mail", "settings", "folders", "list"]
+    assert "--dry-run" in seen[1] and "--yes" not in seen[1]
+    assert preview["dry_run"] is True and preview["applied"] is False
+    assert preview["preview"]["resolved_rows"] == [
+        {"id": "f1", "name": "Archive", "path": "Archive", "color": "#8080FF"}
+    ]
+
+    seen = _queue_run(monkeypatch, [_proc(rows), _proc({"action": "deleted",
+                                                        "count": 1, "ids": ["f1"]})])
+    real = asyncio.run(
+        srv.call_tool_impl("proton_mail", {"action": "mailbox_delete",
+                                           "params": {"kind": "folder",
+                                                      "ref": "Archive"},
+                                           "confirm": True})
+    )
+    assert seen[1][:5] == [str(runner.PROTON_BIN), "--output", "json",
+                           "--no-input", "--yes"]
+    assert "--dry-run" not in seen[1]
+    assert real["applied"] is True

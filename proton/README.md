@@ -59,9 +59,9 @@ Log in once, user-only (never automate this — password + 2FA):
 
 | Tool | Reads (run directly) | Gated (`confirm=true`) |
 |---|---|---|
-| `proton_mail` | `status`, `list`, `search`, `get`, `attachments_list`, `attachments_download`, `conversation_attachments_list`, `conversation_attachments_download`, `drafts_list`, `drafts_get`, `drafts_create`, `reply_draft` | `send`, `move`, `label`, `unlabel`, `mark`, `trash`, `drafts_send` |
+| `proton_mail` | `status`, `list`, `search`, `get`, `mailboxes_list`, `attachments_list`, `attachments_download`, `conversation_attachments_list`, `conversation_attachments_download`, `drafts_list`, `drafts_get`, `drafts_create`, `reply_draft` | `send`, `move`, `label`, `unlabel`, `mark`, `trash`, `drafts_send`, `mailbox_create`, `mailbox_update`, `mailbox_delete`, `mailbox_reorder` |
 | `proton_calendar` | `calendars`, `events_list`, `events_get` | `events_create`, `events_delete` |
-| `proton_drive` | `list`, `get`, `download` | `upload`, `trash` |
+| `proton_drive` | `list`, `get`, `download` | `upload`, `trash`, `create`, `move`, `copy`, `rename` |
 | `proton_photos` | `list`, `albums`, `download` | `trash`, `delete`, `favorite`, `unfavorite` |
 
 Every call takes `{"action": ..., "params": {...}}`. `download` is a read but writes locally — only into a caller-named `dest_dir`. Mail `send` accepts an optional `attach` list of paths staged under `/srv/mcp_files/send` at 0644, each named as the attachment should read: every path must resolve under the send dir and exist as a regular file, the total attachment bytes across one call are capped at 200 MiB, and anything outside the send dir is refused before the CLI runs.
@@ -78,6 +78,14 @@ Draft workflow: `drafts_create` or `reply_draft` writes a draft (the body rides 
 - **`delete` is PERMANENT** — photos are removed outright, not moved to trash. Every dry-run preview response for `delete` carries a `warning` to that effect.
 - Album management (`albums create/add/remove/update/delete/share`) and photo upload/links/share are deliberately not exposed yet; only `albums list` is wired.
 - The drive library (`drive items list`) is separate from the photo library and cannot be mounted/browsed as photos — the CLI keeps them in disjoint namespaces.
+
+### Folder management (`proton_mail` and `proton_drive`)
+
+`proton_mail` manages the two trees Proton keeps apart — folders (a message lives in one) and labels (a message carries any number) — through one `kind` parameter (`folder` or `label`) rather than ten action names, because the CLI builds both trees from one command. `mailboxes_list` lists one tree; `mailbox_create`, `mailbox_update`, `mailbox_delete` and `mailbox_reorder` are gated. Folders only nest, so `parent` and `notify` are refused for `kind: label`. `mailbox_update`, `mailbox_delete` and `mailbox_reorder` take ids (preferred) or names: the wrapper reads the tree once first, resolves each reference (unknown → refusal, a name matching two rows → refused with the candidate ids) and sends only the resolved ids to the CLI. The preview shows those rows (`resolved_row`/`resolved_rows`) before anything is deleted or reordered. `mailbox_delete` is the CLI's Forever class; the wrapper adds `--yes` itself on the real run, so consent cannot be skipped. A delete removes the folder or label, not the mail it held (the CLI's own guide; the messages stay in `all`).
+
+`proton_drive` gains `create`, `move`, `copy` and `rename`. `create` is idempotent: it reads the path first, and when the folder is already there it returns `applied: false, already_exists: true` with the folder's id instead of running the create (a file at that path is refused as a conflict). `move`/`copy` take `paths` (at most 50) and/or a `filter` selection (`keyword`, `pattern`, `larger_than`, `smaller_than`, `older_than`, `newer_than`, `scope`, `recursive`, `all`, `limit`) plus a required `into`; a path-less filter must name a selection (`recursive` and `limit` only modify one), `limit` must be positive (0 is the CLI's no-cap value and is refused), a filtered call carries the CLI's 150-item cap by default, and `all: true` is previewed but only applies on a `confirm=true` call. Renaming is `drive items update --name` — a bare name, no path.
+
+`confirm: true` is required for every mutation above; the previews carry `resolved_row(s)`, `requested`, `into`, `filter` and `requested_name` where they apply. See [docs/folder-management-spec.md](docs/folder-management-spec.md) for the argv table, validation order and test map.
 
 **Caveat:** the `status` action is remapped to `proton mail messages count`, whose CLI verb supports **only `--folder`** — no other filter key maps to it. Filter keys other than `folder` are silently dropped for `status`; use `list`/`search` for full filter support.
 

@@ -41,8 +41,12 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
     "proton_mail": {
         "tool": tools.MAIL_TOOL,
         "description": (
-            "Proton Mail via proton-cli: reads status/list/search/get, gated "
-            "send/move/label/unlabel/mark/trash (bulk-capable via filter). "
+            "Proton Mail via proton-cli: reads status/list/search/get, "
+            "gated send/move/label/unlabel/mark/trash (bulk-capable via filter). "
+            "Folder and label management: read mailboxes_list, gated "
+            "mailbox_create/mailbox_update/mailbox_delete/mailbox_reorder "
+            "(kind= folder|label; references resolve by id or name before the "
+            "call). "
             "Note: status is a count per folder and the CLI's count verb maps "
             "only the filter's folder key — other filter keys apply to "
             "list/search, not status. "
@@ -63,6 +67,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "list",
             "search",
             "get",
+            "mailboxes_list",
             "attachments_list",
             "attachments_download",
             "conversation_attachments_list",
@@ -179,12 +184,72 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "refs": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Explicit message ids for a bulk gated action (exclusive with filter)",
+                "description": (
+                    "Explicit message ids for a bulk gated action (exclusive "
+                    "with filter); for mailbox_delete/mailbox_reorder the "
+                    "folder or label references, ids preferred (a name is "
+                    "resolved by the wrapper before the call, at most 100)"
+                ),
             },
             "into": {"type": "string", "description": "Destination folder (move)"},
             "label": {"type": "string", "description": "Label name (label/unlabel)"},
             "read": {"type": "boolean", "description": "mark: set read (mark only, true required)"},
             "unread": {"type": "boolean", "description": "mark: set unread (mark only, true required)"},
+            "kind": {
+                "type": "string",
+                "enum": ["folder", "label"],
+                "description": (
+                    "Which tree the mailbox_* actions target: folder (a message "
+                    "lives in one) or label (a message carries any number). "
+                    "Required by all five mailbox actions."
+                ),
+            },
+            "name": {
+                "type": "string",
+                "description": (
+                    "New name for a folder or label (mailbox_create required, "
+                    "mailbox_update optional): a bare name, non-empty"
+                ),
+            },
+            "color": {
+                "type": "string",
+                "description": (
+                    "Accent colour, by name or #RRGGBB (mailbox_create/"
+                    "mailbox_update). Absent: the CLI's default #8080FF on "
+                    "create, current colour kept on update"
+                ),
+            },
+            "parent": {
+                "type": "string",
+                "description": (
+                    "Folder to put a folder inside, by full id or name "
+                    "(kind=folder only; a short id does not resolve). 'none' "
+                    "on mailbox_update returns it to the top level"
+                ),
+            },
+            "notify": {
+                "type": "boolean",
+                "description": (
+                    "Mail-arrival notification switch (kind=folder only), "
+                    "emitted as --notify=<value> whenever passed. Absent: the "
+                    "CLI's default (true on create, unchanged on update)"
+                ),
+            },
+            "ref": {
+                "type": "string",
+                "description": (
+                    "One folder or label reference, id first (mailbox_update "
+                    "required; a one-item alias for refs on mailbox_delete/"
+                    "mailbox_reorder)"
+                ),
+            },
+            "alphabetical": {
+                "type": "boolean",
+                "description": (
+                    "mailbox_reorder: sort every list by name instead of "
+                    "naming items (exclusive with refs/ref)"
+                ),
+            },
         },
     },
     "proton_calendar": {
@@ -214,7 +279,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "tool": tools.DRIVE_TOOL,
         "description": (
             "Proton Drive via proton-cli: reads list/get/download, gated "
-            "upload/trash. " + GATING_DOC
+            "upload/trash, plus folder management: gated create/move/copy/"
+            "rename (create is idempotent: an existing folder short-circuits "
+            "with already_exists; move/copy take paths or a filter selection). "
+            + GATING_DOC
         ),
         "reads": ("list", "get", "download"),
         "gated": tuple(sorted(tools.DRIVE_TOOL.GATED_ACTIONS)),
@@ -222,7 +290,62 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "extra_params": {
             "id": {"type": "string", "description": "Item id or drive item path (get; the CLI resolves the argument as a path)"},
             "dir": {"type": "string", "description": "Drive directory (list) or destination dir (upload)"},
-            "path": {"type": "string", "description": "Drive item path (download, get) or local file (upload)"},
+            "path": {
+                "type": "string",
+                "description": (
+                    "Drive item path: the item (download, get), the folder to "
+                    "make (create) or the item to rename (rename); a local "
+                    "file for upload. Absolute, leading '/'"
+                ),
+            },
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Drive paths to move or copy (absolute, at most 50). "
+                    "Optional when filter is given; at least one of the two "
+                    "is required"
+                ),
+            },
+            "filter": {
+                "type": "object",
+                "additionalProperties": False,
+                "description": (
+                    "Selection by narrowing flags for move/copy instead of "
+                    "naming paths: keyword, pattern, larger_than, smaller_than, "
+                    "older_than, newer_than, scope (a folder path), recursive "
+                    "(boolean modifier), all (boolean) and limit. A call with "
+                    "no paths must name a selection (recursive and limit only "
+                    "modify one); limit must be positive and defaults to 150; "
+                    "all: true runs only on the confirm call"
+                ),
+                "properties": {
+                    "keyword": {"type": "string"},
+                    "pattern": {"type": "string"},
+                    "larger_than": {"type": "string"},
+                    "smaller_than": {"type": "string"},
+                    "older_than": {"type": "string"},
+                    "newer_than": {"type": "string"},
+                    "scope": {"type": "string"},
+                    "recursive": {"type": "boolean"},
+                    "all": {"type": "boolean"},
+                    "limit": {"type": "integer"},
+                },
+            },
+            "into": {
+                "type": "string",
+                "description": (
+                    "Destination folder for move/copy, absolute; it must "
+                    "already exist"
+                ),
+            },
+            "name": {
+                "type": "string",
+                "description": (
+                    "New bare name for rename (no '/'); renaming is "
+                    "`drive items update --name`"
+                ),
+            },
             "limit": {
                 "type": "integer",
                 "description": (

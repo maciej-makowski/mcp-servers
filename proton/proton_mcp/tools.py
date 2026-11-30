@@ -62,6 +62,17 @@ __all__ = [
     "_dry_run_envelope",
     "_affected_count",
     "_refs_error",
+    "_mailbox_tree",
+    "_mailbox_ref_list",
+    "_mailbox_fields_error",
+    "_mailbox_row",
+    "_drive_paths_error",
+    "_drive_filter_argv",
+    "MAILBOX_KINDS",
+    "MAILBOX_ACTIONS",
+    "DRIVE_FOLDER_ACTIONS",
+    "MAILBOX_REF_CAP",
+    "DRIVE_PATH_CAP",
     "_attach_shape_error",
     "_attach_gate",
     "_attach_files_error",
@@ -341,11 +352,243 @@ MAIL_FORMAT_ACTIONS = frozenset({"send", "drafts_create", "reply_draft"})
 FORMAT_VALUES = ("text", "html")
 
 
+# --- folder management: mail folders/labels and drive folders (design §3) ----
+#
+# One action per CLI argv shape. The mail tree noun comes from `kind`: folders
+# and labels are the same command with a different noun (the CLI builds both
+# trees from one function), so five actions cover both. Every reference a
+# caller gives is resolved against one list read before the mutation runs
+# (D6), so only ids reach argv and a name can never resolve differently inside
+# the CLI than it did in the preview.
+
+MAILBOX_KINDS = {"folder": "folders", "label": "labels"}
+MAILBOX_REF_CAP = 100
+DRIVE_PATH_CAP = 50
+
+MAILBOX_ACTIONS = frozenset(
+    {"mailbox_create", "mailbox_update", "mailbox_delete", "mailbox_reorder"}
+)
+DRIVE_FOLDER_ACTIONS = frozenset({"create", "move", "copy", "rename"})
+
+# Drive's narrowing flags, in the order design §3.1 prints them. `recursive`
+# and `all` are bare switches; the rest take a value.
+DRIVE_FILTER_VALUE_FLAGS = (
+    ("keyword", "--keyword"),
+    ("pattern", "--pattern"),
+    ("larger_than", "--larger-than"),
+    ("smaller_than", "--smaller-than"),
+    ("older_than", "--older-than"),
+    ("newer_than", "--newer-than"),
+    ("scope", "--scope"),
+)
+DRIVE_FILTER_KEYS = tuple(k for k, _ in DRIVE_FILTER_VALUE_FLAGS) + (
+    "recursive",
+    "all",
+    "limit",
+)
+# Keys that name a selection. `recursive` only widens one and `limit` only
+# caps it, so neither can stand alone (design §3.3 step 1).
+DRIVE_SELECTION_KEYS = tuple(k for k, _ in DRIVE_FILTER_VALUE_FLAGS)
+
+DRIVE_WHOLE_DRIVE_NOTE = (
+    "`all: true` is set with no narrowing key: the selection is the whole "
+    "drive. Check the preview's count and ids before approving."
+)
+
+
+def _mailbox_tree(params: dict) -> tuple[str | None, str | None]:
+    """Resolve `kind` to the CLI's tree noun; ('folders'|'labels', None)."""
+    kind = params.get("kind")
+    if not isinstance(kind, str) or kind not in MAILBOX_KINDS:
+        return None, (
+            "'kind' must be 'folder' or 'label' (which tree the action "
+            f"targets), got {kind!r}"
+        )
+    return MAILBOX_KINDS[kind], None
+
+
+def _mailbox_ref_list(action: str, params: dict) -> tuple[list[str] | None, str | None]:
+    """The reference list for delete/reorder: `refs`, or `ref` as a one-item
+    alias. Strings only (names and ids), non-empty, capped at 100 (D9)."""
+    if "refs" in params:
+        refs = params["refs"]
+        if not isinstance(refs, list):
+            return None, (
+                f"{action}: 'refs' must be a list of references, "
+                f"got {type(refs).__name__}"
+            )
+        items = list(refs)
+    elif "ref" in params:
+        items = [params["ref"]]
+    else:
+        return None, f"{action} requires 'refs' (a list of references) or 'ref'"
+    if not items:
+        return None, f"{action} requires at least one reference"
+    bad = [r for r in items if not isinstance(r, str) or not r.strip()]
+    if bad:
+        return None, (
+            f"{action}: every reference must be a non-empty string, got: "
+            + ", ".join(type(r).__name__ for r in bad[:3])
+        )
+    if len(items) > MAILBOX_REF_CAP:
+        return None, (
+            f"{action} accepts at most {MAILBOX_REF_CAP} references per call, "
+            f"got {len(items)}"
+        )
+    return items, None
+
+
+def _mailbox_row(row: dict) -> dict:
+    """The preview's row shape: {id, name, path, color}, absent keys omitted
+    (a label has no path; design §3.4)."""
+    return {k: row[k] for k in ("id", "name", "path", "color") if k in row}
+
+
+def _mailbox_fields_error(action: str, params: dict, folder: bool) -> str | None:
+    """Type checks for the fields create and update pass through to CLI flags.
+
+    A present-but-empty name is refused rather than silently dropped (design
+    §3.3 step 3); `parent`/`notify` never reach a label's argv (the caller's
+    tree check runs first).
+    """
+    if "name" in params:
+        name = params["name"]
+        if not isinstance(name, str) or not name.strip():
+            return f"{action}: 'name' must be a non-empty string"
+    if "color" in params:
+        color = params["color"]
+        if not isinstance(color, str) or not color.strip():
+            return (
+                f"{action}: 'color' must be a non-empty string "
+                "(an accent name or #RRGGBB)"
+            )
+    if folder and "parent" in params:
+        parent = params["parent"]
+        if not isinstance(parent, str) or not parent.strip():
+            return (
+                f"{action}: 'parent' must be a non-empty folder id or name "
+                "('none' for the top level)"
+            )
+    if "notify" in params and not isinstance(params["notify"], bool):
+        return f"{action}: 'notify' must be a boolean"
+    return None
+
+
+def _drive_paths_error(action: str, paths) -> tuple[list[str] | None, str | None]:
+    """`paths` shape: a list of absolute ('/'-leading) paths, at most 50."""
+    if paths is None:
+        return [], None
+    if not isinstance(paths, list):
+        return None, (
+            f"{action}: 'paths' must be a list of drive paths, "
+            f"got {type(paths).__name__}"
+        )
+    bad = [p for p in paths if not isinstance(p, str) or not p.startswith("/")]
+    if bad:
+        return None, (
+            f"{action}: every 'paths' entry must be an absolute drive path "
+            f"starting with '/', got {bad[0]!r}"
+        )
+    if len(paths) > DRIVE_PATH_CAP:
+        return None, (
+            f"{action} accepts at most {DRIVE_PATH_CAP} paths per call, "
+            f"got {len(paths)}"
+        )
+    return list(paths), None
+
+
+def _drive_filter_argv(
+    action: str, filt: dict, has_paths: bool
+) -> tuple[list[str], dict | None, str | None, str | None]:
+    """Map a drive `filter` object to its CLI flags, echoed, with the rail.
+
+    Returns (argv flags, echo, note, error). Key order follows design §3.1;
+    a path-less filter must name a selection, `recursive` and `limit` alone
+    are refused, `limit` must be positive (0 is the CLI's no-cap value), and
+    a filtered call defaults to --limit 150 (the CLI's own default).
+    """
+    unknown = [k for k in filt if k not in DRIVE_FILTER_KEYS]
+    if unknown:
+        return [], None, None, (
+            f"{action}: unknown 'filter' key(s): {', '.join(sorted(unknown))}; "
+            "allowed: " + ", ".join(DRIVE_FILTER_KEYS)
+        )
+    if filt.get("all") is not None and not isinstance(filt.get("all"), bool):
+        return [], None, None, (
+            f"{action}: filter 'all' must be a boolean, "
+            f"got {type(filt['all']).__name__}"
+        )
+    argv: list[str] = []
+    echo: dict = {}
+    for key, flag in DRIVE_FILTER_VALUE_FLAGS:
+        value = filt.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            return [], None, None, (
+                f"{action}: filter '{key}' must be a string, "
+                f"got {type(value).__name__}"
+            )
+        argv += [flag, value]
+        echo[key] = value
+    if filt.get("recursive") is not None:
+        if not isinstance(filt["recursive"], bool):
+            return [], None, None, (
+                f"{action}: filter 'recursive' must be a boolean, "
+                f"got {type(filt['recursive']).__name__}"
+            )
+        if filt["recursive"]:
+            argv.append("--recursive")
+            echo["recursive"] = True
+    limit = filt.get("limit")
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return [], None, None, (
+                f"{action}: filter 'limit' must be an integer, "
+                f"got {type(limit).__name__}"
+            )
+        if limit <= 0:
+            return [], None, None, (
+                f"{action}: filter 'limit' must be positive (0 is the CLI's "
+                "no-cap value and would act on an unbounded selection; use "
+                "'all': true to say so explicitly)"
+            )
+
+    narrowed = any(
+        isinstance(filt.get(k), str) and filt.get(k) for k in DRIVE_SELECTION_KEYS
+    )
+    selects_all = filt.get("all") is True
+    if not has_paths and not narrowed and not selects_all:
+        return [], None, None, (
+            f"{action}: a filter with no 'paths' must name a selection "
+            "(keyword, pattern, larger_than, smaller_than, older_than, "
+            "newer_than, scope, or all: true); 'recursive' and 'limit' only "
+            "modify one"
+        )
+
+    note = None
+    if selects_all:
+        argv.append("--all")
+        echo["all"] = True
+        if not narrowed:
+            note = DRIVE_WHOLE_DRIVE_NOTE
+    elif limit is not None:
+        argv += ["--limit", str(limit)]
+        echo["limit"] = limit
+    else:
+        argv += ["--limit", str(DEFAULT_BULK_LIMIT)]
+        echo["limit"] = DEFAULT_BULK_LIMIT
+    return argv, echo, note, None
+
+
 class MailTool(_BaseTool):
     """Actions on `proton mail`."""
 
     GATED_ACTIONS = frozenset(
-        {"send", "move", "label", "unlabel", "mark", "trash", "drafts_send"}
+        {
+            "send", "move", "label", "unlabel", "mark", "trash", "drafts_send",
+            "mailbox_create", "mailbox_update", "mailbox_delete", "mailbox_reorder",
+        }
     )
     FORMAT_ACTIONS = MAIL_FORMAT_ACTIONS
 
@@ -386,6 +629,13 @@ class MailTool(_BaseTool):
         return []
 
     def _read(self, action: str, params: dict) -> dict:
+        if action == "mailboxes_list":
+            # The account's own folders or labels, by kind: one list command
+            # per tree, the same read the reference resolution uses.
+            tree, err = _mailbox_tree(params)
+            if err:
+                return self._validation_error(err)
+            return self._run(["mail", "settings", tree, "list"])
         if action == "status":
             # `mail status` doesn't exist in the CLI; remap to
             # `mail messages count` (per-folder/label counts). `count`
@@ -521,6 +771,239 @@ class MailTool(_BaseTool):
             return self._run(args, stdin_text=stdin_text)
         raise ValueError(f"unknown read action {action!r} for mail")
 
+    # -- mail folders and labels (design §3.1-§3.4) --------------------------
+
+    def _mailbox_read(self, tree: str) -> tuple[list | None, dict | None]:
+        """One list read of the chosen tree: (rows, None) or (None, result).
+
+        A read that ran and failed is returned untagged (the download
+        pre-flight precedent): the CLI's own error, never a validation
+        failure. A success the wrapper cannot parse is the same kind of
+        answer and is handed back rather than guessed at.
+        """
+        res = self._run(["mail", "settings", tree, "list"])
+        if not res.get("success"):
+            return None, res
+        data = res.get("data")
+        rows = data.get(tree) if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return None, res
+        return rows, None
+
+    def _match_ref(self, tree: str, ref: str, rows: list) -> tuple[dict | None, dict | None]:
+        """Resolve one reference: full id first, then case-insensitive name.
+
+        No match is a not_found validation refusal; two matches an ambiguous
+        one carrying the candidate ids (design §3.3 step 4, D6).
+        """
+        thing = "folder" if tree == "folders" else "label"
+        by_id = [r for r in rows if isinstance(r, dict) and r.get("id") == ref]
+        matches = by_id or [
+            r
+            for r in rows
+            if isinstance(r, dict)
+            and str(r.get("name", "")).casefold() == ref.casefold()
+        ]
+        if len(matches) == 1:
+            return matches[0], None
+        if not matches:
+            kind = "folder" if tree == "folders" else "label"
+            err = self._validation_error(
+                f"no {thing} matches {ref!r} (by id or name); "
+                f"mailboxes_list with kind '{kind}' shows the ids"
+            )
+            err["reason"] = "not_found"
+            return None, err
+        ids = [str(r.get("id")) for r in matches]
+        err = self._validation_error(
+            f"{ref!r} matches {len(matches)} {thing}s ({', '.join(ids)}); "
+            "use the id"
+        )
+        err["reason"] = "ambiguous"
+        err["candidates"] = ids
+        return None, err
+
+    def _resolve_refs(
+        self, tree: str, refs: list[str]
+    ) -> tuple[list[dict] | None, dict | None]:
+        """Resolve every reference against one list read."""
+        rows, failure = self._mailbox_read(tree)
+        if failure is not None:
+            return None, failure
+        resolved: list[dict] = []
+        for ref in refs:
+            row, err = self._match_ref(tree, ref, rows)
+            if err is not None:
+                return None, err
+            resolved.append(row)
+        return resolved, None
+
+    def _mailbox_mutate(self, action: str, params: dict, dry_run: bool) -> dict:
+        tree, err = _mailbox_tree(params)
+        if err:
+            return self._validation_error(err)
+        folder = tree == "folders"
+        if not folder:
+            # Labels do not nest and are not a landing place for mail, so the
+            # folder-only switches are refused rather than dropped (D3).
+            for key in ("parent", "notify"):
+                if key in params:
+                    return self._validation_error(
+                        f"{action}: '{key}' applies to folders only "
+                        "(labels do not nest and are not a landing place for mail)"
+                    )
+        if action == "mailbox_create":
+            return self._mailbox_create(tree, folder, params, dry_run)
+        if action == "mailbox_update":
+            return self._mailbox_update(tree, folder, params, dry_run)
+        if action == "mailbox_delete":
+            return self._mailbox_delete(tree, params, dry_run)
+        if action == "mailbox_reorder":
+            return self._mailbox_reorder(tree, params, dry_run)
+        raise ValueError(f"unknown gated action {action!r} for mail")
+
+    def _mailbox_create(self, tree: str, folder: bool, params: dict, dry_run: bool) -> dict:
+        """`create --name NAME [--color C] [--parent F] [--notify=<bool>]`.
+
+        No positionals, so no `--`. `--notify` is emitted whenever the caller
+        passes it (the CLI's own default is true); `--color` is a pass-through
+        (absent, the CLI applies its default accent, D11).
+        """
+        if "name" not in params:
+            return self._validation_error("mailbox_create requires a non-empty 'name'")
+        err = _mailbox_fields_error("mailbox_create", params, folder)
+        if err:
+            return self._validation_error(err)
+        name = params["name"]
+        args = ["mail", "settings", tree, "create", "--name", name]
+        if "color" in params:
+            args += ["--color", params["color"]]
+        if folder and "parent" in params:
+            args += ["--parent", params["parent"]]
+        if folder and "notify" in params:
+            args.append(f"--notify={'true' if params['notify'] else 'false'}")
+        res = self._run(args, dry_run=dry_run)
+        out = dict(res)
+        requested = {"name": name}
+        for key in ("color", "parent", "notify"):
+            if folder and key in params:
+                requested[key] = params[key]
+        out["requested"] = requested
+        return out
+
+    def _mailbox_update(self, tree: str, folder: bool, params: dict, dry_run: bool) -> dict:
+        """`update [--name N] [--color C] [--parent F|none] [--notify=<bool>] -- ID`.
+
+        The positional is the resolved id, never the caller's name: the CLI
+        looks the positional up as a label id verbatim (fact 5, §3.1).
+        """
+        ref = params.get("ref")
+        if not isinstance(ref, str) or not ref:
+            return self._validation_error(
+                "mailbox_update requires 'ref' (the folder or label id, or its name)"
+            )
+        fields = [k for k in ("name", "color", "parent", "notify") if k in params]
+        if not fields:
+            return self._validation_error(
+                "mailbox_update requires at least one of 'name', 'color', "
+                "'parent', 'notify'"
+            )
+        err = _mailbox_fields_error("mailbox_update", params, folder)
+        if err:
+            return self._validation_error(err)
+        rows, failure = self._mailbox_read(tree)
+        if failure is not None:
+            return failure
+        row, err_res = self._match_ref(tree, ref, rows)
+        if err_res is not None:
+            return err_res
+        args = ["mail", "settings", tree, "update"]
+        if "name" in params:
+            args += ["--name", params["name"]]
+        if "color" in params:
+            args += ["--color", params["color"]]
+        if folder and "parent" in params:
+            args += ["--parent", params["parent"]]
+        if folder and "notify" in params:
+            # The CLI acts only on a flag it saw changed (`c.Changed`), so the
+            # value is always spelled out: `--notify=false` alone would leave
+            # notify true as a silent no-op (design §3.1).
+            args.append(f"--notify={'true' if params['notify'] else 'false'}")
+        args += ["--", str(row.get("id", ref))]
+        res = self._run(args, dry_run=dry_run)
+        out = dict(res)
+        out["resolved_row"] = _mailbox_row(row)
+        out["requested"] = {k: params[k] for k in fields}
+        return out
+
+    def _mailbox_delete(self, tree: str, params: dict, dry_run: bool) -> dict:
+        """`delete -- ID...` with resolved ids; `--yes` on the real run only.
+
+        The CLI classes a delete as Forever and refuses without `--yes` under
+        `--no-input`; the wrapper adds the flag itself, so an agent cannot
+        skip the consent by omitting it (D5). The preview passes nothing: the
+        CLI consults consent only on the real path (S08).
+        """
+        refs, err = _mailbox_ref_list("mailbox_delete", params)
+        if err:
+            return self._validation_error(err)
+        resolved, failure = self._resolve_refs(tree, refs)
+        if failure is not None:
+            return failure
+        ids = [str(r.get("id", "")) for r in resolved]
+        args = ["mail", "settings", tree, "delete", "--", *ids]
+        res = self._run(
+            args, dry_run=dry_run, extra_flags=None if dry_run else ["--yes"]
+        )
+        out = dict(res)
+        out["resolved_rows"] = [_mailbox_row(r) for r in resolved]
+        return out
+
+    def _mailbox_reorder(self, tree: str, params: dict, dry_run: bool) -> dict:
+        """`reorder [--alphabetical] -- ID...`; refs xor alphabetical.
+
+        Proton keeps one sequence per list, so naming items from different
+        parents is the CLI's own refusal; the wrapper resolves the refs but
+        never reorders them (design §3.3 step 3).
+        """
+        alphabetical = params.get("alphabetical")
+        if alphabetical is not None and not isinstance(alphabetical, bool):
+            return self._validation_error(
+                "mailbox_reorder: 'alphabetical' must be a boolean"
+            )
+        has_refs = "refs" in params or "ref" in params
+        if alphabetical is True and has_refs:
+            return self._validation_error(
+                "mailbox_reorder names references or passes 'alphabetical', not both"
+            )
+        if alphabetical is True:
+            return self._run(
+                ["mail", "settings", tree, "reorder", "--alphabetical", "--"],
+                dry_run=dry_run,
+            )
+        refs, err = _mailbox_ref_list("mailbox_reorder", params)
+        if err:
+            return self._validation_error(err)
+        resolved, failure = self._resolve_refs(tree, refs)
+        if failure is not None:
+            return failure
+        ids = [str(r.get("id", "")) for r in resolved]
+        args = ["mail", "settings", tree, "reorder", "--", *ids]
+        res = self._run(args, dry_run=dry_run)
+        out = dict(res)
+        # The CLI's answer carries the ids in the resulting order; when it
+        # does, the preview lists the rows in that order rather than the
+        # caller's (design §3.4).
+        data = res.get("data")
+        order: list = resolved
+        if isinstance(data, dict) and isinstance(data.get("ids"), list):
+            by_id = {str(r.get("id")): r for r in resolved}
+            order = [by_id[str(i)] for i in data["ids"] if str(i) in by_id]
+            seen = {str(r.get("id")) for r in order}
+            order += [r for r in resolved if str(r.get("id")) not in seen]
+        out["resolved_rows"] = [_mailbox_row(r) for r in order]
+        return out
+
     def _attachment_list(self, action: str, head: list[str], params: dict) -> dict:
         """Attachment list is a passthrough read: flags first, then `--`, then
         the reference positional (the `--` marks the wrapper's own data for
@@ -612,6 +1095,8 @@ class MailTool(_BaseTool):
         return out
 
     def _mutate(self, action: str, params: dict, dry_run: bool = False) -> dict:
+        if action in MAILBOX_ACTIONS:
+            return self._mailbox_mutate(action, params, dry_run)
         if action == "send":
             to, subject, body = params.get("to"), params.get("subject"), params.get("body")
             if not to or subject is None:
@@ -845,7 +1330,9 @@ class CalendarTool(_BaseTool):
 class DriveTool(_BaseTool):
     """Actions on `proton drive`."""
 
-    GATED_ACTIONS = frozenset({"upload", "trash"})
+    GATED_ACTIONS = frozenset(
+        {"upload", "trash", "create", "move", "copy", "rename"}
+    )
 
     def _read(self, action: str, params: dict) -> dict:
         if action == "list":
@@ -958,6 +1445,8 @@ class DriveTool(_BaseTool):
         raise ValueError(f"unknown read action {action!r} for drive")
 
     def _mutate(self, action: str, params: dict, dry_run: bool = False) -> dict:
+        if action in DRIVE_FOLDER_ACTIONS:
+            return self._drive_folder(action, params, dry_run)
         if action == "upload":
             path = params.get("path")
             if not path:
@@ -988,6 +1477,146 @@ class DriveTool(_BaseTool):
                 return self._validation_error(f"trash: {err}")
             return self._run(["drive", "items", "trash", *[str(r) for r in refs]], dry_run=dry_run)
         raise ValueError(f"unknown gated action {action!r} for drive")
+
+    # -- drive folders (design §3.1-§3.4) ------------------------------------
+
+    def _drive_folder(self, action: str, params: dict, dry_run: bool) -> dict:
+        if action == "create":
+            return self._drive_create(params, dry_run)
+        if action == "rename":
+            return self._drive_rename(params, dry_run)
+        return self._drive_relocate(action, params, dry_run)
+
+    def _drive_create(self, params: dict, dry_run: bool) -> dict:
+        """`drive items create -- PATH`, idempotent by pre-check (D7).
+
+        The CLI's plan appends the leaf path unconditionally and turns the
+        server's already-exists answer into a refusal (S15), so a repeat
+        create's outcome would be unprobed; one `get` first turns it into a
+        clean short-circuit that also supplies the existing folder's id.
+        """
+        path = params.get("path")
+        if not isinstance(path, str) or not path.startswith("/"):
+            return self._validation_error(
+                "create requires 'path' (an absolute drive folder path "
+                "starting with '/')"
+            )
+        check = self._run(["drive", "items", "get", path])
+        if check.get("success"):
+            data = check.get("data")
+            item = data if isinstance(data, dict) else {}
+            if str(item.get("type", "")).lower() == "file":
+                # A file at the path is a conflict, not a folder to report:
+                # without the pre-check the CLI would plan the creation and
+                # the server would answer with a folder-exists refusal (S15).
+                return {
+                    "success": False,
+                    "conflict": True,
+                    "error": (
+                        f"create: a file already exists at {path!r}; refusing "
+                        "to create a folder over it"
+                    ),
+                }
+            out = {
+                "success": True,
+                "applied": False,
+                "already_exists": True,
+                "data": {
+                    "action": "created",
+                    "count": 0,
+                    "dry_run": bool(dry_run),
+                    "kind": "folder",
+                    "name": path,
+                },
+            }
+            if item.get("link_id"):
+                out["ids"] = [str(item["link_id"])]
+            return out
+        if not (
+            check.get("exit_code") == 3 or check.get("meaning") == "not-found"
+        ):
+            # Anything but a clean not-found is the CLI's own error, untagged:
+            # a read ran, so the validation tag's invariant does not hold.
+            return check
+        return self._run(["drive", "items", "create", "--", path], dry_run=dry_run)
+
+    def _drive_rename(self, params: dict, dry_run: bool) -> dict:
+        """`drive items update --name NAME -- PATH`.
+
+        Renaming is `update --name`, not a verb of its own (D10); the name is
+        a bare name, so a '/' is refused before the CLI sees it.
+        """
+        path = params.get("path")
+        if not isinstance(path, str) or not path.startswith("/"):
+            return self._validation_error(
+                "rename requires 'path' (an absolute drive item path "
+                "starting with '/')"
+            )
+        name = params.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return self._validation_error("rename requires a non-empty 'name'")
+        if "/" in name:
+            return self._validation_error(
+                "rename: 'name' is a bare name, so it cannot contain '/' "
+                "(move the item instead)"
+            )
+        res = self._run(
+            ["drive", "items", "update", "--name", name, "--", path],
+            dry_run=dry_run,
+        )
+        out = dict(res)
+        out["requested_name"] = name
+        return out
+
+    def _drive_relocate(self, action: str, params: dict, dry_run: bool) -> dict:
+        """`drive items move|copy --into DEST [FILTER] -- PATH...`.
+
+        Paths and a filter selection are both accepted (D8); a path-less
+        filter must name a selection, `limit` must be positive, a filtered
+        call carries the 150 cap rail, and `all: true` runs only on the
+        confirm call (D14).
+        """
+        into = params.get("into")
+        if not isinstance(into, str) or not into.startswith("/"):
+            return self._validation_error(
+                f"{action} requires 'into' (an absolute destination folder "
+                "path starting with '/')"
+            )
+        paths, err = _drive_paths_error(action, params.get("paths"))
+        if err:
+            return self._validation_error(err)
+        filt = params.get("filter")
+        if filt is not None and not isinstance(filt, dict):
+            return self._validation_error(
+                f"{action}: 'filter' must be an object, got {type(filt).__name__}"
+            )
+        if not paths and filt is None:
+            return self._validation_error(
+                f"{action} requires 'paths' (a list of drive paths) or a "
+                "'filter' selection"
+            )
+        flags: list[str] = []
+        echo = None
+        note = None
+        if filt is not None:
+            flags, echo, note, err = _drive_filter_argv(action, filt, bool(paths))
+            if err:
+                return self._validation_error(err)
+            if filt.get("all") is True and not dry_run and params.get("confirm") is not True:
+                return self._validation_error(
+                    f"{action}: 'all': true covers an uncapped selection, so "
+                    "the real run needs confirm=true (the preview call is "
+                    "how the scope is seen)"
+                )
+        args = ["drive", "items", action, "--into", into, *flags, "--", *paths]
+        res = self._run(args, dry_run=dry_run)
+        out = dict(res)
+        out["into"] = into
+        if echo is not None:
+            out["filter"] = echo
+        if note:
+            out["note"] = note
+        return out
 
 
 MAIL_TOOL = MailTool()

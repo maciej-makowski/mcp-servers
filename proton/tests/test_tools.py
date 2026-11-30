@@ -2164,3 +2164,645 @@ def test_body_and_everyone_shape_refusals(rec, spool, action):
             assert r["validation"] is True, bad
             assert "everyone" in r["error"], bad
             assert rec["argv"] == [], bad
+
+
+# --- folder management: mail folders/labels and drive folders -----------------
+#
+# Reference resolution costs one list read before the mutation, so these cases
+# use a queued recorder: `procs` is consumed one subprocess call at a time and
+# `argvs` keeps every argv a case produced.
+
+FOLDERS = [
+    {"id": "f1", "name": "Archive", "color": "#8080FF", "type": 3,
+     "path": "Archive", "parent": "", "notify": True},
+    {"id": "f2", "name": "Receipts", "color": "#8080FF", "type": 3,
+     "path": "Archive/Receipts", "parent": "f1"},
+    {"id": "f3", "name": "Tax", "color": "#AAAAAA", "type": 3,
+     "path": "Tax", "parent": "", "notify": False},
+]
+
+LABELS = [
+    {"id": "l1", "name": "donation", "color": "#8080FF", "type": 1},
+    {"id": "l2", "name": "gift-aid", "color": "#8080FF", "type": 1},
+]
+
+
+@pytest.fixture
+def recq(monkeypatch, tmp_path):
+    """Recorder over subprocess.run that pops one queued proc per call."""
+    fake_bin = tmp_path / "proton"
+    fake_bin.write_text("#!/bin/sh\ntrue\n")
+    monkeypatch.setattr(runner, "PROTON_BIN", fake_bin)
+    calls = {"argv": [], "argvs": [], "procs": [], "inputs": []}
+
+    def fake_run(args, input=None, capture_output=True, text=True, timeout=None, **kw):
+        calls["argv"] = list(args)
+        calls["argvs"].append(list(args))
+        calls["inputs"].append(input)
+        calls["timeout"] = timeout
+        queue = calls["procs"]
+        return queue.pop(0) if queue else make_proc()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+def _list_payload(tree: str, rows: list):
+    return proc_json({tree: rows, "count": len(rows)})
+
+
+def _not_found_proc():
+    return make_proc(stdout="no such item", returncode=3)
+
+
+# --- mailboxes_list ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind, tree", [("folder", "folders"), ("label", "labels")])
+def test_mailboxes_list_argv_per_kind(recq, kind, tree):
+    recq["procs"] = [_list_payload(tree, FOLDERS if tree == "folders" else LABELS)]
+    r = tools.MAIL_TOOL.dispatch("mailboxes_list", {"kind": kind})
+    assert r["success"] is True
+    assert tail_without_globals(recq["argv"]) == ["mail", "settings", tree, "list"]
+    assert "--dry-run" not in recq["argv"]
+
+
+@pytest.mark.parametrize("kind", [None, "", "folders", 3, True])
+def test_mailboxes_list_requires_a_known_kind(recq, kind):
+    r = tools.MAIL_TOOL.dispatch("mailboxes_list", {"kind": kind} if kind is not None else {})
+    assert r["validation"] is True
+    assert recq["argvs"] == []
+    assert "kind" in r["error"]
+
+
+# --- mailbox_create ----------------------------------------------------------
+
+
+def test_mailbox_create_folder_argv_and_requested(recq):
+    recq["procs"] = [proc_json({"action": "created", "count": 1, "kind": "folder",
+                                "name": "Receipts", "ids": ["f9"]})]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_create",
+        {"kind": "folder", "name": "Receipts", "color": "#8080FF",
+         "parent": "f1", "notify": True},
+    )
+    assert tail_without_globals(recq["argv"]) == [
+        "mail", "settings", "folders", "create",
+        "--name", "Receipts", "--color", "#8080FF",
+        "--parent", "f1", "--notify=true",
+    ]
+    assert "--" not in recq["argv"]
+    assert r["applied"] is False and r["dry_run"] is True
+    assert r["preview"]["requested"] == {
+        "name": "Receipts", "color": "#8080FF", "parent": "f1", "notify": True,
+    }
+
+
+def test_mailbox_create_label_minimal_argv(recq):
+    recq["procs"] = [proc_json({"action": "created", "count": 1, "kind": "label",
+                                "name": "donation", "ids": ["l9"]})]
+    r = tools.MAIL_TOOL.dispatch("mailbox_create", {"kind": "label", "name": "donation"})
+    assert tail_without_globals(recq["argv"]) == [
+        "mail", "settings", "labels", "create", "--name", "donation",
+    ]
+    assert r["preview"]["requested"] == {"name": "donation"}
+
+
+def test_mailbox_create_notify_false_is_emitted(recq):
+    recq["procs"] = [proc_json({"action": "created", "count": 1})]
+    tools.MAIL_TOOL.dispatch(
+        "mailbox_create", {"kind": "folder", "name": "Quiet", "notify": False}
+    )
+    assert "--notify=false" in recq["argv"]
+    assert "--notify" not in recq["argv"]
+
+
+@pytest.mark.parametrize(
+    "params, needle",
+    [
+        ({"kind": "folder"}, "'name'"),
+        ({"kind": "folder", "name": ""}, "non-empty"),
+        ({"kind": "folder", "name": "   "}, "non-empty"),
+        ({"kind": "folder", "name": 5}, "non-empty"),
+        ({"kind": "folder", "name": "x", "color": ""}, "color"),
+        ({"kind": "folder", "name": "x", "parent": ""}, "parent"),
+        ({"kind": "folder", "name": "x", "notify": "yes"}, "notify"),
+        ({"kind": "label", "name": "x", "parent": "f1"}, "parent"),
+        ({"kind": "label", "name": "x", "notify": False}, "notify"),
+    ],
+)
+def test_mailbox_create_validation(recq, params, needle):
+    for confirm in (False, True):
+        r = tools.MAIL_TOOL.dispatch("mailbox_create", params, confirm=confirm)
+        assert r["success"] is False, (params, confirm)
+        assert needle in str(r), (params, confirm, r)
+    assert recq["argvs"] == []
+
+
+# --- mailbox_update ----------------------------------------------------------
+
+
+def test_mailbox_update_argv_uses_resolved_id(recq):
+    recq["procs"] = [
+        _list_payload("folders", FOLDERS),
+        proc_json({"action": "updated", "count": 1, "kind": "folder",
+                   "name": "Archive2", "ids": ["f1"]}),
+    ]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_update",
+        {"kind": "folder", "ref": "Archive", "name": "Archive2",
+         "color": "#123456", "parent": "none", "notify": False},
+        confirm=True,
+    )
+    assert recq["argvs"][0][4:] == ["mail", "settings", "folders", "list"]
+    assert recq["argvs"][1][4:] == [
+        "mail", "settings", "folders", "update",
+        "--name", "Archive2", "--color", "#123456",
+        "--parent", "none", "--notify=false", "--", "f1",
+    ]
+    assert r["applied"] is True
+    assert r["data"]["action"] == "updated"
+
+
+def test_mailbox_update_label_omits_folder_only_flags(recq):
+    recq["procs"] = [
+        _list_payload("labels", LABELS),
+        proc_json({"action": "updated", "count": 1, "kind": "label", "ids": ["l1"]}),
+    ]
+    tools.MAIL_TOOL.dispatch(
+        "mailbox_update", {"kind": "label", "ref": "donation", "name": "donations"},
+        confirm=True,
+    )
+    argv = recq["argvs"][1]
+    assert "--parent" not in argv and "--notify" not in argv
+    assert argv[-2:] == ["--", "l1"]
+
+
+def test_mailbox_update_notify_true_is_spelled_out(recq):
+    """Rev 3's MAJOR: update acts only on a flag it saw changed, so both
+    values travel as `--notify=<value>`."""
+    recq["procs"] = [_list_payload("folders", FOLDERS), proc_json({"action": "updated"})]
+    tools.MAIL_TOOL.dispatch(
+        "mailbox_update", {"kind": "folder", "ref": "f1", "notify": True}, confirm=True
+    )
+    assert "--notify=true" in recq["argvs"][1]
+
+
+@pytest.mark.parametrize(
+    "params, needle",
+    [
+        ({"kind": "folder"}, "'ref'"),
+        ({"kind": "folder", "ref": "f1"}, "at least one"),
+        ({"kind": "folder", "ref": "f1", "name": ""}, "non-empty"),
+        ({"kind": "folder", "ref": "f1", "name": "  "}, "non-empty"),
+        ({"kind": "label", "ref": "l1", "color": "#fff", "parent": "f1"}, "parent"),
+        ({"kind": "folder", "ref": 5, "name": "x"}, "'ref'"),
+    ],
+)
+def test_mailbox_update_validation(recq, params, needle):
+    for confirm in (False, True):
+        r = tools.MAIL_TOOL.dispatch("mailbox_update", params, confirm=confirm)
+        assert r["success"] is False, (params, confirm)
+        assert needle in str(r), (params, confirm, r)
+    assert recq["argvs"] == []
+
+
+def test_mailbox_update_resolution_refusals(recq):
+    recq["procs"] = [_list_payload("folders", FOLDERS)]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_update", {"kind": "folder", "ref": "Nope", "name": "x"}
+    )
+    assert r["preview"]["validation"] is True
+    assert r["preview"]["reason"] == "not_found"
+    assert len(recq["argvs"]) == 1  # only the list read ran
+
+    dups = [{"id": "d1", "name": "Dup"}, {"id": "d2", "name": "dup"}]
+    recq["argvs"] = []
+    recq["procs"] = [_list_payload("folders", dups)]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_update", {"kind": "folder", "ref": "DUP", "name": "x"}
+    )
+    assert r["preview"]["reason"] == "ambiguous"
+    assert r["preview"]["candidates"] == ["d1", "d2"]
+    assert len(recq["argvs"]) == 1
+
+
+def test_mailbox_update_list_failure_is_untagged(recq):
+    recq["procs"] = [make_proc(stdout="auth", returncode=2)]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_update", {"kind": "folder", "ref": "Archive", "name": "x"},
+        confirm=True,
+    )
+    assert r["success"] is False
+    assert r["auth_required"] is True
+    assert "validation" not in r
+    assert len(recq["argvs"]) == 1
+
+
+# --- mailbox_delete ----------------------------------------------------------
+
+
+def test_mailbox_delete_preview_and_real_argv(recq):
+    recq["procs"] = [
+        _list_payload("folders", FOLDERS),
+        proc_json({"action": "deleted", "count": 2, "kind": "folder",
+                   "ids": ["f1", "f3"]}),
+    ]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_delete", {"kind": "folder", "refs": ["Archive", "f3"]}
+    )
+    assert tail_without_globals(recq["argvs"][1]) == [
+        "mail", "settings", "folders", "delete", "--", "f1", "f3",
+    ]
+    assert "--yes" not in recq["argvs"][1]
+    assert recq["argvs"][1][:5] == [
+        str(runner.PROTON_BIN), "--output", "json", "--no-input", "--dry-run",
+    ]
+    assert r["preview"]["resolved_rows"] == [
+        {"id": "f1", "name": "Archive", "path": "Archive", "color": "#8080FF"},
+        {"id": "f3", "name": "Tax", "path": "Tax", "color": "#AAAAAA"},
+    ]
+
+    recq["argvs"] = []
+    recq["procs"] = [
+        _list_payload("folders", FOLDERS),
+        proc_json({"action": "deleted", "count": 2, "kind": "folder",
+                   "ids": ["f1", "f3"]}),
+    ]
+    r2 = tools.MAIL_TOOL.dispatch(
+        "mailbox_delete", {"kind": "folder", "refs": ["f1", "f3"]}, confirm=True
+    )
+    assert recq["argvs"][1][:5] == [
+        str(runner.PROTON_BIN), "--output", "json", "--no-input", "--yes",
+    ]
+    assert "--dry-run" not in recq["argvs"][1]
+    assert r2["applied"] is True
+
+
+def test_mailbox_delete_ref_alias_and_cap_boundary(recq):
+    rows = [{"id": f"id{i}", "name": f"n{i}"} for i in range(100)]
+    recq["procs"] = [_list_payload("folders", rows), proc_json({"action": "deleted"})]
+    ok = tools.MAIL_TOOL.dispatch(
+        "mailbox_delete", {"kind": "folder", "ref": "id0"}, confirm=True
+    )
+    assert ok["success"] is True
+    assert recq["argvs"][1][-2:] == ["--", "id0"]
+
+    recq["argvs"] = []
+    recq["procs"] = [_list_payload("folders", rows), proc_json({"action": "deleted"})]
+    ok = tools.MAIL_TOOL.dispatch(
+        "mailbox_delete",
+        {"kind": "folder", "refs": [f"id{i}" for i in range(100)]},
+        confirm=True,
+    )
+    assert ok["success"] is True
+    assert recq["argvs"][1][-101] == "--"
+    assert recq["argvs"][1][-100:] == [f"id{i}" for i in range(100)]
+
+    recq["argvs"] = []
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_delete",
+        {"kind": "folder", "refs": [f"id{i}" for i in range(101)]},
+        confirm=True,
+    )
+    assert r["validation"] is True and "100" in r["error"]
+    assert recq["argvs"] == []
+
+
+@pytest.mark.parametrize(
+    "params, needle",
+    [
+        ({"kind": "folder"}, "refs"),
+        ({"kind": "folder", "refs": "f1"}, "list"),
+        ({"kind": "folder", "refs": []}, "at least one"),
+        ({"kind": "folder", "refs": ["f1", ""]}, "non-empty"),
+        ({"kind": "folder", "refs": ["f1", 2]}, "non-empty"),
+    ],
+)
+def test_mailbox_delete_shape_refusals(recq, params, needle):
+    for confirm in (False, True):
+        r = tools.MAIL_TOOL.dispatch("mailbox_delete", params, confirm=confirm)
+        assert r["success"] is False, params
+        assert needle in str(r), (params, r)
+    assert recq["argvs"] == []
+
+
+# --- mailbox_reorder ---------------------------------------------------------
+
+
+def test_mailbox_reorder_refs_argv_and_row_order(recq):
+    recq["procs"] = [
+        _list_payload("folders", FOLDERS),
+        proc_json({"action": "reordered", "count": 3, "kind": "folder",
+                   "ids": ["f3", "f1", "f2"]}),
+    ]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_reorder", {"kind": "folder", "refs": ["Tax", "Archive"]}
+    )
+    assert tail_without_globals(recq["argvs"][1]) == [
+        "mail", "settings", "folders", "reorder", "--", "f3", "f1",
+    ]
+    assert [row["id"] for row in r["preview"]["resolved_rows"]] == ["f3", "f1"]
+
+
+def test_mailbox_reorder_alphabetical_argv(recq):
+    recq["procs"] = [proc_json({"action": "reordered", "count": 3, "kind": "label"})]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_reorder", {"kind": "label", "alphabetical": True}, confirm=True
+    )
+    assert recq["argvs"][0][4:] == [
+        "mail", "settings", "labels", "reorder", "--alphabetical", "--",
+    ]
+    assert r["success"] is True
+
+
+@pytest.mark.parametrize(
+    "params, needle",
+    [
+        ({"kind": "folder"}, "requires"),
+        ({"kind": "folder", "alphabetical": True, "refs": ["f1"]}, "not both"),
+        ({"kind": "folder", "alphabetical": "yes"}, "boolean"),
+        ({"kind": "folder", "refs": [f"id{i}" for i in range(101)]}, "100"),
+    ],
+)
+def test_mailbox_reorder_rails(recq, params, needle):
+    for confirm in (False, True):
+        r = tools.MAIL_TOOL.dispatch("mailbox_reorder", params, confirm=confirm)
+        assert r["success"] is False, params
+        assert needle in str(r), (params, r)
+    assert recq["argvs"] == []
+
+
+def test_mailbox_reorder_accepts_100_refs(recq):
+    rows = [{"id": f"id{i}", "name": f"n{i}"} for i in range(100)]
+    recq["procs"] = [_list_payload("labels", rows), proc_json({"action": "reordered"})]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_reorder",
+        {"kind": "label", "refs": [f"id{i}" for i in range(100)]},
+        confirm=True,
+    )
+    assert r["success"] is True
+
+
+def test_mailbox_reorder_uses_caller_order(recq):
+    """The wrapper never reorders the refs it was given (the CLI owns order)."""
+    recq["procs"] = [_list_payload("folders", FOLDERS), proc_json({"action": "reordered"})]
+    tools.MAIL_TOOL.dispatch(
+        "mailbox_reorder", {"kind": "folder", "refs": ["Tax", "Archive"]}, confirm=True
+    )
+    assert recq["argvs"][1][-2:] == ["f3", "f1"]
+
+
+# --- gating sets -------------------------------------------------------------
+
+
+def test_folder_actions_are_gated():
+    assert tools.MAILBOX_ACTIONS <= tools.MAIL_TOOL.GATED_ACTIONS
+    assert tools.DRIVE_FOLDER_ACTIONS <= tools.DRIVE_TOOL.GATED_ACTIONS
+    assert "mailboxes_list" not in tools.MAIL_TOOL.GATED_ACTIONS
+
+
+# --- drive folder actions ----------------------------------------------------
+
+
+def test_drive_create_pre_check_then_create(recq):
+    recq["procs"] = [
+        _not_found_proc(),
+        proc_json({"action": "created", "count": 2, "kind": "folder",
+                   "name": "/A/B", "paths": ["/A", "/A/B"]}),
+    ]
+    out = tools.DRIVE_TOOL.dispatch("create", {"path": "/A/B"})
+    assert recq["argvs"][0][4:] == ["drive", "items", "get", "/A/B"]
+    assert tail_without_globals(recq["argvs"][1]) == [
+        "drive", "items", "create", "--", "/A/B",
+    ]
+    assert recq["argvs"][1][:5] == [
+        str(runner.PROTON_BIN), "--output", "json", "--no-input", "--dry-run",
+    ]
+    assert out["applied"] is False and out["dry_run"] is True
+    assert out["preview"]["data"]["count"] == 2
+
+
+def test_drive_create_already_exists_short_circuits(recq):
+    recq["procs"] = [proc_json({"type": "folder", "link_id": "L1", "name": "B"})]
+    out = tools.DRIVE_TOOL.dispatch("create", {"path": "/A/B"}, confirm=True)
+    assert len(recq["argvs"]) == 1  # one get, no create
+    assert out["success"] is True
+    assert out["applied"] is False
+    assert out["already_exists"] is True
+    assert out["ids"] == ["L1"]
+    assert out["data"] == {
+        "action": "created", "count": 0, "dry_run": False,
+        "kind": "folder", "name": "/A/B",
+    }
+
+
+def test_drive_create_already_exists_preview_envelope(recq):
+    recq["procs"] = [proc_json({"type": "folder", "link_id": "L1"})]
+    out = tools.DRIVE_TOOL.dispatch("create", {"path": "/A/B"})
+    assert len(recq["argvs"]) == 1
+    assert out["success"] is True and out["applied"] is False
+    assert out["dry_run"] is True
+    assert out["already_exists"] is True
+    assert out["next_step"] == "Nothing changed: the folder already exists."
+    assert out["preview"]["data"]["dry_run"] is True
+    assert out["preview"]["data"]["count"] == 0
+
+
+def test_drive_create_file_conflict(recq):
+    recq["procs"] = [proc_json({"type": "file", "link_id": "L2"})]
+    out = tools.DRIVE_TOOL.dispatch("create", {"path": "/A/B"}, confirm=True)
+    assert len(recq["argvs"]) == 1
+    assert out["success"] is False
+    assert out["conflict"] is True
+    assert "/A/B" in out["error"]
+
+
+def test_drive_create_get_failure_passes_through(recq):
+    recq["procs"] = [make_proc(stdout="auth", returncode=2)]
+    out = tools.DRIVE_TOOL.dispatch("create", {"path": "/A/B"}, confirm=True)
+    assert out["success"] is False
+    assert out["auth_required"] is True
+    assert "validation" not in out
+    assert len(recq["argvs"]) == 1
+
+
+@pytest.mark.parametrize("path", [None, "", "A/B", 5])
+def test_drive_create_requires_absolute_path(recq, path):
+    r = tools.DRIVE_TOOL.dispatch("create", {"path": path} if path is not None else {})
+    assert r["success"] is False
+    assert r["preview"]["validation"] is True
+    assert "path" in r["preview"]["error"]
+    assert recq["argvs"] == []
+
+
+def test_drive_rename_argv(recq):
+    recq["procs"] = [proc_json({"action": "updated", "count": 1, "name": "B"})]
+    out = tools.DRIVE_TOOL.dispatch("rename", {"path": "/A/B", "name": "C"})
+    assert tail_without_globals(recq["argv"]) == [
+        "drive", "items", "update", "--name", "C", "--", "/A/B",
+    ]
+    assert out["preview"]["requested_name"] == "C"
+    assert out["applied"] is False
+
+
+@pytest.mark.parametrize(
+    "params, needle",
+    [
+        ({"path": "A/B", "name": "C"}, "path"),
+        ({"path": "/A/B"}, "name"),
+        ({"path": "/A/B", "name": "  "}, "name"),
+        ({"path": "/A/B", "name": "C/D"}, "'/'"),
+    ],
+)
+def test_drive_rename_validation(recq, params, needle):
+    for confirm in (False, True):
+        r = tools.DRIVE_TOOL.dispatch("rename", params, confirm=confirm)
+        assert r["success"] is False, params
+        assert needle in str(r), (params, r)
+    assert recq["argvs"] == []
+
+
+def test_drive_move_paths_argv(recq):
+    recq["procs"] = [proc_json({"action": "moved", "count": 2, "kind": "item",
+                                "ids": ["i1", "i2"]})]
+    out = tools.DRIVE_TOOL.dispatch(
+        "move", {"paths": ["/a", "/b"], "into": "/dst"}
+    )
+    assert tail_without_globals(recq["argv"]) == [
+        "drive", "items", "move", "--into", "/dst", "--", "/a", "/b",
+    ]
+    assert "--limit" not in recq["argv"]
+    assert out["preview"]["into"] == "/dst"
+    assert "filter" not in out["preview"]
+
+
+@pytest.mark.parametrize("action", ["move", "copy"])
+def test_drive_relocate_filter_argv_and_echo(recq, action):
+    recq["procs"] = [proc_json({"action": "moved", "count": 1, "ids": ["i1"]})]
+    out = tools.DRIVE_TOOL.dispatch(
+        action,
+        {"into": "/dst",
+         "filter": {"keyword": "tmp", "recursive": True, "limit": 10}},
+    )
+    assert tail_without_globals(recq["argv"]) == [
+        "drive", "items", action, "--into", "/dst",
+        "--keyword", "tmp", "--recursive", "--limit", "10", "--",
+    ]
+    assert out["preview"]["filter"] == {
+        "keyword": "tmp", "recursive": True, "limit": 10,
+    }
+    assert "note" not in out["preview"]
+
+
+def test_drive_move_filter_defaults_limit_150(recq):
+    recq["procs"] = [proc_json({"action": "moved"})]
+    out = tools.DRIVE_TOOL.dispatch(
+        "move", {"into": "/dst", "filter": {"scope": "/x"}}
+    )
+    argv = recq["argv"]
+    assert argv[-3:] == ["--limit", "150", "--"]
+    assert out["preview"]["filter"]["limit"] == 150
+
+
+def test_drive_move_all_rail_preview_then_real(recq):
+    recq["procs"] = [proc_json({"action": "moved", "count": 9, "ids": ["i1"]})]
+    out = tools.DRIVE_TOOL.dispatch("copy", {"into": "/dst", "filter": {"all": True}})
+    argv = recq["argv"]
+    assert "--all" in argv
+    assert "--limit" not in argv
+    assert argv[:5] == [
+        str(runner.PROTON_BIN), "--output", "json", "--no-input", "--dry-run",
+    ]
+    assert out["preview"]["filter"]["all"] is True
+    assert "whole drive" in out["preview"]["note"]
+
+    recq["procs"] = [proc_json({"action": "copied", "count": 9, "ids": ["i1"]})]
+    out2 = tools.DRIVE_TOOL.dispatch(
+        "copy", {"into": "/dst", "filter": {"all": True}}, confirm=True
+    )
+    assert "--all" in recq["argv"]
+    assert "--dry-run" not in recq["argv"]
+    assert out2["applied"] is True
+
+
+def test_drive_move_all_needs_confirm_on_the_real_path(recq):
+    """The rail is enforced in the tool layer too, not just by dispatch."""
+    r = tools.DRIVE_TOOL._mutate(
+        "move", {"into": "/dst", "filter": {"all": True}}, dry_run=False
+    )
+    assert r["validation"] is True
+    assert "confirm" in r["error"]
+    assert recq["argvs"] == []
+
+
+def test_drive_move_all_with_narrowing_has_no_note(recq):
+    recq["procs"] = [proc_json({"action": "moved"})]
+    out = tools.DRIVE_TOOL.dispatch(
+        "move", {"into": "/dst", "filter": {"all": True, "keyword": "x"}}
+    )
+    assert "note" not in out["preview"]
+
+
+@pytest.mark.parametrize(
+    "params, needle",
+    [
+        ({"into": "/dst"}, "paths"),
+        ({"into": "dst", "paths": ["/a"]}, "into"),
+        ({"into": "/dst", "paths": ["a"]}, "absolute"),
+        ({"into": "/dst", "paths": "/a"}, "list"),
+        ({"into": "/dst", "filter": {"recursive": True}}, "selection"),
+        ({"into": "/dst", "filter": {"limit": 5}}, "selection"),
+        ({"into": "/dst", "filter": {"all": False}}, "selection"),
+        ({"into": "/dst", "filter": {}}, "selection"),
+        ({"into": "/dst", "filter": {"limit": 0}}, "positive"),
+        ({"into": "/dst", "filter": {"scope": "/x", "limit": "5"}}, "integer"),
+        ({"into": "/dst", "filter": {"scope": "/x", "limit": True}}, "integer"),
+        ({"into": "/dst", "filter": {"scope": 5}}, "string"),
+        ({"into": "/dst", "filter": {"scope": "/x", "all": "yes"}}, "boolean"),
+        ({"into": "/dst", "filter": {"scope": "/x", "recursive": "yes"}}, "boolean"),
+        ({"into": "/dst", "filter": {"scope": "/x", "bogus": 1}}, "unknown"),
+        ({"into": "/dst", "filter": "/x"}, "object"),
+    ],
+)
+def test_drive_relocate_validation(recq, params, needle):
+    for action in ("move", "copy"):
+        for confirm in (False, True):
+            r = tools.DRIVE_TOOL.dispatch(action, params, confirm=confirm)
+            assert r["success"] is False, (action, params, confirm)
+            assert needle in str(r), (action, params, confirm, r)
+    assert recq["argvs"] == []
+
+
+def test_drive_relocate_path_cap_boundary(recq):
+    recq["procs"] = [proc_json({"action": "moved"})]
+    ok = tools.DRIVE_TOOL.dispatch(
+        "move", {"into": "/dst", "paths": [f"/p{i}" for i in range(50)]}, confirm=True
+    )
+    assert ok["success"] is True
+
+    recq["argvs"] = []
+    r = tools.DRIVE_TOOL.dispatch(
+        "move", {"into": "/dst", "paths": [f"/p{i}" for i in range(51)]}, confirm=True
+    )
+    assert r["validation"] is True and "50" in r["error"]
+    assert recq["argvs"] == []
+
+
+def test_drive_relocate_paths_plus_recursive_filter_accepted(recq):
+    """Rev 11: the selection rule binds only a call with no paths."""
+    recq["procs"] = [proc_json({"action": "moved"})]
+    out = tools.DRIVE_TOOL.dispatch(
+        "move", {"into": "/dst", "paths": ["/a"], "filter": {"recursive": True}}
+    )
+    assert out["success"] is True
+    assert "--recursive" in recq["argv"]
+
+
+def test_drive_move_preview_envelope(recq):
+    recq["procs"] = [proc_json({"action": "moved", "count": 1, "ids": ["i1"]})]
+    out = tools.DRIVE_TOOL.dispatch("move", {"paths": ["/a"], "into": "/dst"})
+    assert out["success"] is True
+    assert out["applied"] is False and out["dry_run"] is True
+    assert out["action"] == "move"
+    assert out["next_step"] == NEXT_STEP
