@@ -34,8 +34,12 @@ from .base import (
     _affected_count,
     _dry_run_envelope,
     _is_validation_error,
+    _filter_rail_error,
     _limit_error,
     _map_filter,
+    _paging_error,
+    _paging_flags,
+    _paging_scope_error,
     _refs_error,
     _result,
 )
@@ -592,6 +596,10 @@ class MailTool(_BaseTool):
     )
     FORMAT_ACTIONS = MAIL_FORMAT_ACTIONS
 
+    def _param_scope_error(self, action: str, params: dict) -> str | None:
+        """Paging is an allowlist: an action that does not page refuses it."""
+        return _paging_scope_error(action, params)
+
     def _format_error(self, action: str, params: dict) -> str | None:
         """Validate the optional body ``format`` before anything runs.
 
@@ -647,11 +655,12 @@ class MailTool(_BaseTool):
             return self._run(args)
         if action == "list":
             args = ["mail", "messages", "list"]
+            err = _paging_error(action, params) or _filter_rail_error(action, params)
+            if err:
+                return self._validation_error(err)
             if "filter" in params:
-                err = _limit_error(params["filter"])
-                if err:
-                    return self._validation_error(err)
                 args += _map_filter(params["filter"])
+            args += _paging_flags(params)
             return self._run(args)
         if action == "search":
             # The CLI has no `search` verb; its search mechanism is
@@ -662,11 +671,12 @@ class MailTool(_BaseTool):
             if not query:
                 return self._validation_error("search requires 'query'")
             args = ["mail", "messages", "list", "--keyword", str(query)]
+            err = _paging_error(action, params) or _filter_rail_error(action, params)
+            if err:
+                return self._validation_error(err)
             if "filter" in params:
-                err = _limit_error(params["filter"])
-                if err:
-                    return self._validation_error(err)
                 args += _map_filter(params["filter"])
+            args += _paging_flags(params)
             return self._run(args)
         if action == "get":
             if not params.get("id"):

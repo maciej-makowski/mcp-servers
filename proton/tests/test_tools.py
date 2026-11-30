@@ -187,14 +187,23 @@ def test_search_requires_query(rec):
 
 
 def test_search_with_filter_passthrough(rec):
-    """Filter flags pass through verbatim (limit/all are bulk rails, not
-    read filters, so they are not forwarded here)."""
+    """Filter flags pass through verbatim."""
     tools.MAIL_TOOL.dispatch(
-        "search", {"query": "invoice", "filter": {"folder": "all", "limit": 50}}
+        "search", {"query": "invoice", "filter": {"folder": "all"}}
     )
     args = tail_without_globals(rec["argv"])
     assert args[:3] == ["mail", "messages", "list"]
     assert ["--keyword", "invoice", "--folder", "all"] == args[3:]
+
+
+def test_search_refuses_filter_limit(rec):
+    """filter.limit was validated and dropped on reads; it is refused now, and
+    the top-level limit is the page size (proton-list-pagination-design D1-D4)."""
+    res = tools.MAIL_TOOL.dispatch(
+        "search", {"query": "invoice", "filter": {"limit": 50}}
+    )
+    assert res.get("validation") is True
+    assert rec["argv"] == []
 
 
 def test_read_with_confirm_param_ignores_it(rec):

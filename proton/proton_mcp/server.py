@@ -81,6 +81,21 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "filter": True,
         "extra_params": {
             "query": {"type": "string", "description": "Search query (search action)"},
+            "page": {
+                "type": "integer",
+                "description": (
+                    "Which page of results, counting from zero (list and search). "
+                    "Maps to --page; absent means the CLI's own default of 0"
+                ),
+            },
+            "limit": {
+                "type": "integer",
+                "description": (
+                    "Rows per page, 1 to 200 (list and search; this is the page size, "
+                    "not the bulk rail). 0 is refused: the CLI reads it as the whole "
+                    "collection. Absent means the CLI's own 25"
+                ),
+            },
             "id": {
                 "type": "string",
                 "description": "Message, conversation or draft reference (get, attachment and drafts actions)",

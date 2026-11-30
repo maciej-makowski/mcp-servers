@@ -10,6 +10,7 @@ No third-party plugin: the wrapper is small, owned, and testable. Every mutating
 - Email bodies are piped **over stdin** (never in argv).
 - Gated (mutating) actions are double-keyed: `confirm=false` (default) → the CLI runs with `--dry-run` and returns a preview envelope; `confirm=true` → runs for real.
 - Bulk actions (via a mail filter object) are limited by construction: `--limit 150` by default; `all=true` must be explicit *and* also requires `confirm=true`.
+- Mail reads page: `proton_mail` `list` and `search` take `page` (zero-based) and `limit` (rows per page, 1 to 200). Absent parameters emit no flags, so existing callers see the CLI's own defaults. `limit: 0` is refused on those actions because the CLI reads it as the whole collection; `filter.limit` and `filter.all` are refused there too, since a read would accept and then drop them. Every other action refuses the pair rather than ignoring it.
 - Blocking subprocess calls run off the event loop (`asyncio.to_thread`), so the stdio server stays responsive.
 
 ## Install
