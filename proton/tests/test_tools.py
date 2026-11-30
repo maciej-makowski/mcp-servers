@@ -2277,6 +2277,23 @@ def test_mailbox_create_label_minimal_argv(recq):
     assert r["preview"]["requested"] == {"name": "donation"}
 
 
+def test_mailbox_create_label_echoes_color(recq):
+    """A label's colour reaches argv and the preview echo (design §3.4).
+
+    `parent`/`notify` are folder-only, but `color` applies to both trees, so a
+    label create that passes one must show it before approval.
+    """
+    recq["procs"] = [proc_json({"action": "created", "count": 1, "kind": "label",
+                                "name": "donation", "ids": ["l9"]})]
+    r = tools.MAIL_TOOL.dispatch(
+        "mailbox_create", {"kind": "label", "name": "donation", "color": "olive"}
+    )
+    assert tail_without_globals(recq["argv"]) == [
+        "mail", "settings", "labels", "create", "--name", "donation", "--color", "olive",
+    ]
+    assert r["preview"]["requested"] == {"name": "donation", "color": "olive"}
+
+
 def test_mailbox_create_notify_false_is_emitted(recq):
     recq["procs"] = [proc_json({"action": "created", "count": 1})]
     tools.MAIL_TOOL.dispatch(
