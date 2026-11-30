@@ -895,9 +895,14 @@ class MailTool(_BaseTool):
         res = self._run(args, dry_run=dry_run)
         out = dict(res)
         requested = {"name": name}
-        for key in ("color", "parent", "notify"):
-            if folder and key in params:
-                requested[key] = params[key]
+        # `color` applies to both trees, so it is echoed for a label too;
+        # `parent`/`notify` are folder-only and never reach a label's argv.
+        if "color" in params:
+            requested["color"] = params["color"]
+        if folder:
+            for key in ("parent", "notify"):
+                if key in params:
+                    requested[key] = params[key]
         out["requested"] = requested
         return out
 
