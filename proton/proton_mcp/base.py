@@ -79,6 +79,87 @@ def _limit_error(f: dict) -> str | None:
     return None
 
 
+# -- paging (list and search) ------------------------------------------------
+
+PAGE_SIZE_MAX = 200
+
+# Actions that page by adding --page/--limit to the argv.
+PAGING_READ_ACTIONS = frozenset({"list", "search"})
+
+# Actions that may carry the two parameters at all. drafts_list passes both
+# through on its own terms (its adopted contract, including limit: 0), so it
+# is in the allowlist but not in PAGING_READ_ACTIONS.
+PAGING_ACTIONS = frozenset({"list", "search", "drafts_list"})
+
+
+def _paging_scope_error(action: str, params: dict) -> str | None:
+    """Refuse page/limit on any action outside the paging allowlist.
+
+    Stated as an allowlist because the action set grows: an action that does
+    not page must refuse the pair rather than accept it and drop it.
+    """
+    present = [k for k in ("page", "limit") if k in params]
+    if not present or action in PAGING_ACTIONS:
+        return None
+    names = " and ".join(repr(k) for k in present)
+    return f"{action}: {names} does not apply to this action; paging is accepted on list, search and drafts_list"
+
+
+def _paging_error(action: str, params: dict) -> str | None:
+    """Validate the two page parameters on the read actions (design §3.3)."""
+    if action not in PAGING_READ_ACTIONS:
+        return None
+    if "page" in params:
+        page = params["page"]
+        if isinstance(page, bool) or not isinstance(page, int):
+            return f"{action}: 'page' must be an integer, got {type(page).__name__}"
+        if page < 0:
+            return f"{action}: --page counts from zero: page must be 0 or more, got {page}"
+    if "limit" in params:
+        limit = params["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return f"{action}: 'limit' must be an integer, got {type(limit).__name__}"
+        if limit == 0:
+            return (
+                f"{action}: limit 0 is refused here: the CLI reads it as the whole "
+                f"collection, which for this account is 47,895 messages in one answer. "
+                f"Use a page size of 1 to {PAGE_SIZE_MAX}."
+            )
+        if limit < 0:
+            return f"{action}: 'limit' must be positive, got {limit}"
+        if limit > PAGE_SIZE_MAX:
+            return f"{action}: 'limit' is a page size, at most {PAGE_SIZE_MAX}, got {limit}"
+    return None
+
+
+def _filter_rail_error(action: str, params: dict) -> str | None:
+    """Refuse the filter keys that a read would accept and then drop."""
+    if action not in PAGING_READ_ACTIONS:
+        return None
+    filt = params.get("filter") or {}
+    if filt.get("limit") is not None:
+        return (
+            f"{action}: filter.limit does not page; set the top-level 'limit' "
+            "as the page size on list and search"
+        )
+    if filt.get("all"):
+        return (
+            f"{action}: filter.all does not apply to list or search; the CLI "
+            "registers no --all on a listing, so set 'limit' and 'page' instead"
+        )
+    return None
+
+
+def _paging_flags(params: dict) -> list[str]:
+    """The argv flags the two validated parameters imply (limit, then page)."""
+    out: list[str] = []
+    if params.get("limit") is not None:
+        out += ["--limit", str(params["limit"])]
+    if params.get("page") is not None:
+        out += ["--page", str(params["page"])]
+    return out
+
+
 def _result(data: dict, **extra) -> dict:
     out = dict(data)
     out.update(extra)
@@ -181,6 +262,14 @@ class _BaseTool:
             if bool(params.get("confirm", False)):
                 return _result(refusal, applied=False, dry_run=False, action=action)
             return _dry_run_envelope(action, refusal, self._format_echo(action, params))
+        scope_err = self._param_scope_error(action, params)
+        if scope_err:
+            refusal = self._validation_error(scope_err)
+            if action not in self.GATED_ACTIONS:
+                return refusal
+            if bool(params.get("confirm", False)):
+                return _result(refusal, applied=False, dry_run=False, action=action)
+            return _dry_run_envelope(action, refusal, self._format_echo(action, params))
         if action not in self.GATED_ACTIONS:
             return self._read(action, params)
         confirm = bool(params.get("confirm", False))
@@ -206,6 +295,10 @@ class _BaseTool:
 
     def _mutate(self, action: str, params: dict, dry_run: bool = False) -> dict:  # pragma: no cover
         raise ValueError(f"unknown action {action!r} for {type(self).__name__}")
+
+    def _param_scope_error(self, action: str, params: dict) -> str | None:
+        """Refuse a parameter the action cannot honour, before anything runs."""
+        return None
 
     def _format_error(self, action: str, params: dict) -> str | None:
         """Refuse a ``format`` the tool cannot honour; None means fine."""
