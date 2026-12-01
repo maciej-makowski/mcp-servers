@@ -1218,11 +1218,10 @@ class MailTool(_BaseTool):
 
         args = ["mail", "messages", action]
         if action == "mark":
+            # mark's direction is positional: it has to follow the verb.
             args += argv_extra
         if refs:
             args += [str(r) for r in refs]
-            if action != "mark":
-                args += argv_extra
         filter_echo = None
         if filt:
             args += _map_filter(filt)
@@ -1234,8 +1233,11 @@ class MailTool(_BaseTool):
                 {k: filt[k] for k in BOOLEAN_FILTER_FLAG_MAP if filt.get(k)}
             )
             args += self._bulk_rails(filt)
-            if action == "move":
-                args += ["--into", str(into)]
+        # The action's own flag goes on once, whichever scope selected the
+        # messages. Doing this per branch is how a filter-scoped label lost
+        # its --label while the refs-scoped one kept it.
+        if action != "mark":
+            args += argv_extra
 
         res = self._run(args, dry_run=dry_run)
         out = dict(res)
