@@ -191,6 +191,33 @@ def test_backfill_full_run_completes(tmp_path, clean_state):
     assert store.point_path("profile_settings").exists()
 
 
+def test_probe_covers_month_end_era_starts(tmp_path, clean_state):
+    """Days 29-31 of a month must sit inside some probe window.
+
+    Probe windows used to start at each month start and run 28 days, so the
+    29th-31st belonged to none of them: an era starting on one of those days
+    anchored to the NEXT month. That lost those days and made
+    test_backfill_full_run_completes fail on Saturdays and Sundays.
+    """
+    era_starts = [dt.date(2026, 1, 29), dt.date(2026, 3, 30),
+                  dt.date(2026, 4, 29), dt.date(2026, 5, 31),
+                  dt.date(2026, 7, 30), dt.date(2026, 10, 31)]
+    others = ("daily", "stress", "hrv", "sleep", "body_battery", "hydration",
+              "weight", "weight_goals", "wellness_activities", "weight_all")
+    for index, era_start in enumerate(era_starts):
+        fake = FakeClient()
+        fake.ranged_script["steps"] = era_script(
+            era_start, era_start + dt.timedelta(days=5))
+        for other in others:
+            fake.ranged_script[other] = era_script(*EMPTY_ERA)
+        eng = engine(make_store(tmp_path / str(index)), fake, max_calls=2000)
+        eng._stage_probe()
+        anchor = eng.anchor()
+        assert anchor is not None, era_start
+        assert anchor <= era_start, (era_start, anchor)
+        assert era_start <= anchor + dt.timedelta(days=6), (era_start, anchor)
+
+
 def test_backfill_resumable_across_runs(tmp_path, clean_state):
     fake = FakeClient()
     clock = FakeClock()

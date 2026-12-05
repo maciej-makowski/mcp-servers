@@ -1125,13 +1125,14 @@ class SyncEngine:
         while year >= floor_year:
             self._check_stop()
             if year == today.year:
-                # The current year is scanned monthly directly: its Nov/Dec
-                # tail is invisible to the quarterly samples (Jan/Apr/Jul/Oct).
+                # The current year is scanned from its first window directly:
+                # its Nov/Dec tail is invisible to the quarterly samples
+                # (Jan/Apr/Jul/Oct).
                 year_has_data = True
             else:
                 year_has_data = self._year_quarterly_has_data(family, year)
             if year_has_data:
-                window = self._first_data_month_window(family, year)
+                window = self._first_data_window(family, year)
                 if window is not None:
                     candidate = self._halve_window(family, window[0], window[1])
                     if era is None or candidate < era:
@@ -1140,8 +1141,9 @@ class SyncEngine:
                 continue
             if era is not None:
                 # Boundary year below found data: close the quarterly filter's
-                # blind spots with one monthly scan before concluding empty.
-                window = self._first_data_month_window(family, year)
+                # blind spots with one full-year window scan before concluding
+                # empty.
+                window = self._first_data_window(family, year)
                 if window is not None:
                     candidate = self._halve_window(family, window[0], window[1])
                     if era is None or candidate < era:
@@ -1152,15 +1154,30 @@ class SyncEngine:
             year -= 1  # nothing found yet; keep walking down
         return era
 
-    def _first_data_month_window(self, family: str, year: int):
-        """Earliest data-bearing month window of a year, Jan→Dec (each day of
-        the year lies inside exactly one month window)."""
-        for month in range(1, 13):
+    def _first_data_window(self, family: str, year: int):
+        """Earliest data-bearing 28-day window of a year, contiguous from Jan 1.
+
+        The windows tile the year with no gap and no overlap, so every day of
+        the year lies inside exactly one of them. Tiling from the MONTH starts
+        (the shape this used to have) leaves the 29th-31st of each month inside
+        no window at all: a 6-day era beginning on one of those days anchored
+        to the next month, which both lost those days and made the anchor
+        assertion in test_backfill_full_run_completes fail on Saturdays and
+        Sundays — a real blind spot, not a date-coupled test artifact.
+
+        The last window is clipped to Dec 31 so a probe never reads data that
+        belongs to the following year.
+        """
+        jan1 = dt.date(year, 1, 1)
+        dec31 = dt.date(year, 12, 31)
+        span = dt.timedelta(days=families.PROBE_WINDOW_DAYS)
+        start = jan1
+        while start <= dec31:
             self._check_stop()
-            month_start = dt.date(year, month, 1)
-            if self._probe_window(family, month_start):
-                return (month_start,
-                        month_start + dt.timedelta(days=families.PROBE_WINDOW_DAYS - 1))
+            end = min(start + span - dt.timedelta(days=1), dec31)
+            if self._probe_window(family, start, end):
+                return (start, end)
+            start += span
         return None
 
     def _year_quarterly_has_data(self, family: str, year: int) -> bool:
