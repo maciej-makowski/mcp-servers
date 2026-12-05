@@ -28,6 +28,16 @@ Modes:
       call; exit 3 with the reason otherwise. Used to judge a gated
       action's result (the trash), whose rc is 0 even for a failed call.
 
+  verify-upload <json-file> <expected-name> <expected-size-bytes>
+      Prints nothing and exits 0 when the upload result names the expected
+      object at the expected size; exit 3 with the reason otherwise. The
+      reason names the REAL fault: a failure reported at any depth of the
+      payload, a gated preview (``applied: false`` / ``dry_run: true``,
+      which moves nothing), or a committed object that differs. The upload
+      used to be judged by a walker that only looked for a ``name``/``size``
+      pair and logged ``MISMATCH name=None size=None`` for every other
+      shape, which hid the payload that would have explained it.
+
 An unusable answer exits 3 with a one-line diagnostic on stderr: the
 envelope reports a failure (``success: false``, ``auth_required``, a
 non-null ``error``, a non-zero ``exit_code`` at ANY level of the payload),
@@ -177,6 +187,69 @@ def prune_refs(payload, keep_days=KEEP_DAYS_DEFAULT):
     return refs
 
 
+def _snippet(payload):
+    """One compact line of the payload, for an error that must explain itself."""
+    try:
+        text = json.dumps(payload, default=str)
+    except (TypeError, ValueError):
+        text = repr(payload)
+    return " ".join(text.split())[:300]
+
+
+def verify_upload(payload, want_name, want_size):
+    """Judge an upload result: the committed object must be the expected one.
+
+    The walker descends the whole payload, so a ``name``/``size`` pair nested
+    under ``data`` (the live shape) and one at the top level both count. A
+    failure or a gated preview ANYWHERE is reported as itself, with the
+    payload snippet, instead of collapsing into an empty mismatch: the
+    nightly log used to say ``MISMATCH name=None size=None`` for a dry-run
+    envelope, which is the shape the walker deliberately skips.
+    """
+    if not isinstance(payload, (dict, list)):
+        raise ValueError("upload result is %s, not an object: %s"
+                         % (type(payload).__name__, _snippet(payload)))
+    stack = [payload]
+    found = None
+    failures = []
+    previews = []
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            detail = _failure(node)
+            if detail and detail not in failures:
+                failures.append(detail)
+            if node.get("applied") is False or node.get("dry_run") is True:
+                previews.append(_snippet(node))
+            if found is None and "name" in node and "size" in node:
+                found = node
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    if failures:
+        raise ValueError("%s (result: %s)" % (failures[0], _snippet(payload)))
+    if previews:
+        raise ValueError("gated preview: nothing was uploaded "
+                         "(applied=false/dry_run=true; result: %s)"
+                         % _snippet(payload))
+    if found is None:
+        raise ValueError("no name/size in the upload result: %s"
+                         % _snippet(payload))
+    got_name = found.get("name")
+    try:
+        got_size = int(str(found.get("size")))
+    except (TypeError, ValueError):
+        got_size = None
+    try:
+        expected_size = int(str(want_size))
+    except (TypeError, ValueError):
+        raise ValueError("expected size %r is not an integer" % (want_size,))
+    if got_name != want_name or got_size != expected_size:
+        raise ValueError("committed %r/%r, expected %r/%d"
+                         % (got_name, found.get("size"), want_name,
+                            expected_size))
+
+
 def load(path):
     with open(path, encoding="utf-8") as handle:
         text = handle.read()
@@ -187,12 +260,16 @@ def load(path):
                          % (exc, " ".join(text.split())[:300]))
 
 
-USAGE = "usage: garmin-drive-listing.py {newest|prune-refs|check} <json-file> [--keep-days N]"
+USAGE = ("usage: garmin-drive-listing.py {newest|prune-refs|check} <json-file> "
+         "[--keep-days N]\n"
+         "       garmin-drive-listing.py verify-upload <json-file> "
+         "<expected-name> <expected-size-bytes>")
+MODES = ("newest", "prune-refs", "check", "verify-upload")
 
 
 def main(argv):
     args = argv[1:]
-    if not args or args[0] not in ("newest", "prune-refs", "check"):
+    if not args or args[0] not in MODES:
         print(USAGE, file=sys.stderr)
         return 2
     mode = args[0]
@@ -213,7 +290,8 @@ def main(argv):
             continue
         positional.append(args[index])
         index += 1
-    if len(positional) != 1:
+    want_positional = 3 if mode == "verify-upload" else 1
+    if len(positional) != want_positional:
         print(USAGE, file=sys.stderr)
         return 2
     if "--keep-days" in args and mode != "prune-refs":
@@ -227,6 +305,9 @@ def main(argv):
         payload = load(positional[0])
         if mode == "check":
             check_envelope(payload)
+            return 0
+        if mode == "verify-upload":
+            verify_upload(payload, positional[1], positional[2])
             return 0
         if mode == "newest":
             fields = newest(payload)

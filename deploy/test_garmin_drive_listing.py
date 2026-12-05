@@ -240,5 +240,123 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 3)
 
 
+# Captured live 2026-12-05 from the relay's answer to a real upload: the
+# committed object is reported under data, not at the top level.
+LIVE_UPLOAD = {
+    "success": True,
+    "exit_code": 0,
+    "meaning": "ok",
+    "auth_required": False,
+    "data": {"action": "uploaded", "count": 1, "dry_run": False,
+             "name": "garmin-archive-2026-12-05.age", "size": 397153128},
+    "raw": None,
+    "error": None,
+    "applied": True,
+    "dry_run": False,
+    "action": "upload",
+}
+WANT_NAME = "garmin-archive-2026-12-05.age"
+WANT_SIZE = "397153128"
+
+
+class VerifyUploadTests(unittest.TestCase):
+    """The nightly's verify step must name the real fault.
+
+    The old walker skipped a gated-preview envelope AND its children, so a
+    dry run logged "MISMATCH name=None size=None" and the payload that
+    explained the failure never reached the log (2026-12-02, 04, 05).
+    """
+
+    def verify(self, payload, name=WANT_NAME, size=WANT_SIZE):
+        return run("verify-upload", payload, (name, size))
+
+    def test_live_upload_envelope_verifies(self):
+        proc, _ = self.verify(LIVE_UPLOAD)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "")
+
+    def test_top_level_name_and_size_still_accepted(self):
+        proc, _ = self.verify({"success": True, "name": WANT_NAME,
+                               "size": int(WANT_SIZE)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_size_as_string_accepted(self):
+        proc, _ = self.verify({"success": True, "name": WANT_NAME,
+                               "size": WANT_SIZE})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_gated_preview_is_named_not_a_mismatch(self):
+        proc, _ = self.verify({"success": True, "applied": False,
+                               "dry_run": True,
+                               "data": {"action": "upload",
+                                        "dry_run": True}})
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("gated preview", proc.stderr)
+        self.assertIn("nothing was uploaded", proc.stderr)
+
+    def test_preview_wins_over_a_name_in_the_payload(self):
+        payload = dict(LIVE_UPLOAD, applied=False, dry_run=True)
+        proc, _ = self.verify(payload)
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("gated preview", proc.stderr)
+
+    def test_failed_call_is_named(self):
+        proc, _ = self.verify({"success": False, "exit_code": 1,
+                               "meaning": "not found", "data": None,
+                               "error": None})
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("tool reported failure: not found", proc.stderr)
+
+    def test_nonzero_exit_code_is_named(self):
+        proc, _ = self.verify({"success": True, "exit_code": 4,
+                               "meaning": "already exists"})
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("CLI exit 4", proc.stderr)
+        self.assertIn("already exists", proc.stderr)
+
+    def test_failure_nested_under_data_is_named(self):
+        proc, _ = self.verify({"success": True, "exit_code": 0,
+                               "data": {"items": [], "error": "quota exceeded"}})
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("quota exceeded", proc.stderr)
+
+    def test_missing_name_and_size_says_so_with_the_payload(self):
+        proc, _ = self.verify({"success": True, "exit_code": 0,
+                               "data": {"action": "uploaded", "count": 1}})
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("no name/size in the upload result", proc.stderr)
+        self.assertIn("uploaded", proc.stderr)
+
+    def test_wrong_name_is_reported(self):
+        payload = {"success": True, "name": "garmin-archive-2026-12-04.age",
+                   "size": int(WANT_SIZE)}
+        proc, _ = self.verify(payload)
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("committed", proc.stderr)
+
+    def test_wrong_size_is_reported(self):
+        payload = {"success": True, "name": WANT_NAME, "size": 1}
+        proc, _ = self.verify(payload)
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("committed", proc.stderr)
+
+    def test_unparseable_output_is_reported(self):
+        proc, _ = self.verify("not json at all")
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("unparseable tool output", proc.stderr)
+
+    def test_missing_arguments_is_a_usage_error(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            json.dump(LIVE_UPLOAD, handle)
+            path = handle.name
+        try:
+            proc = subprocess.run([sys.executable, HELPER, "verify-upload", path,
+                                   WANT_NAME], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("verify-upload", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

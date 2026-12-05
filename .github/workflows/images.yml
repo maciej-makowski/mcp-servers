@@ -66,6 +66,8 @@ jobs:
         run: shellcheck -S warning deploy/garmin-archive-*.sh deploy/garmin-notify-drain.sh deploy/test_garmin_archive_*.sh
       - name: checker end-to-end (stub relay)
         run: bash deploy/test_garmin_archive_check.sh
+      - name: backup upload path (stub relay)
+        run: bash deploy/test_garmin_archive_backup.sh
       - name: alert hook and drain
         run: bash deploy/test_garmin_archive_notify.sh
 
