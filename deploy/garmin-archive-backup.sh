@@ -137,46 +137,44 @@ STAGE="/srv/mcp_files/send/garmin-archive-$DATE.age"
 EXPECTED_SIZE=$(stat -c %s "$AGE_FILE")
 install -m 0644 "$AGE_FILE" "$STAGE" \
   || { log "ERROR: spool stage failed"; rm -f -- "$AGE_FILE"; exit 1; }
-UP_OUT="$(python3 "$RELAY_PY" \
-  "$(printf '{"action":"upload","params":{"path":"%s","dir":"/garmin-backups","if_exists":"replace"},"confirm":true}' "$STAGE")" 2>&1)"
-if [ $? -ne 0 ]; then
+UPLOAD_ARGS="$(printf '{"action":"upload","params":{"path":"%s","dir":"/garmin-backups","if_exists":"replace"},"confirm":true}' "$STAGE")"
+# Verify through the shared helper (one implementation with the checker and
+# the prune) and retry once. Judging the envelope here by hand is what hid
+# the 2026-12-02/04/05 failures: the old walker skipped a gated preview
+# envelope together with its children and logged "MISMATCH name=None
+# size=None", so the payload that explained the failure never reached the
+# log. The helper names the real fault (failed call, gated preview, wrong
+# object) and the reason is logged with the payload snippet either way.
+RETRY_SLEEP="${GARMIN_UPLOAD_RETRY_SLEEP:-60}"
+ATTEMPT=1
+VERIFIED=0
+while [ "$ATTEMPT" -le 2 ]; do
+  UP_OUT="$(python3 "$RELAY_PY" "$UPLOAD_ARGS" 2>&1)"
+  UP_RC=$?
+  if [ "$UP_RC" -ne 0 ]; then
+    log "ERROR: proton upload failed via relay (attempt $ATTEMPT/2; rc $UP_RC): ${UP_OUT:0:300}"
+  else
+    UP_TMP="$(mktemp /tmp/garmin-upload.XXXXXX)" || UP_TMP=""
+    if [ -n "$UP_TMP" ] && printf '%s\n' "$UP_OUT" >"$UP_TMP" \
+       && VERIFY_ERR="$(python3 "$DRIVE_HELPER" verify-upload "$UP_TMP" \
+            "garmin-archive-$DATE.age" "$EXPECTED_SIZE" 2>&1)"; then
+      VERIFIED=1
+      [ -n "$UP_TMP" ] && rm -f "$UP_TMP"
+      break
+    fi
+    log "ERROR: upload not verified (attempt $ATTEMPT/2): ${VERIFY_ERR:-could not read the relay output} (relay: ${UP_OUT:0:300})"
+    [ -n "$UP_TMP" ] && rm -f "$UP_TMP"
+  fi
+  ATTEMPT=$((ATTEMPT + 1))
+  if [ "$ATTEMPT" -le 2 ]; then
+    log "retrying the upload in ${RETRY_SLEEP}s"
+    sleep "$RETRY_SLEEP"
+  fi
+done
+if [ "$VERIFIED" != 1 ]; then
   # §6.1 step 7: the local stamp survives; the missing UPLOADED line for
   # today is exactly what the 09:43 checker alarms on.
-  log "ERROR: proton upload failed via relay (local stamp kept: $STAMP); relay: ${UP_OUT:0:300}"
-  rm -f -- "$STAGE" "$AGE_FILE"
-  exit 1
-fi
-# verify the committed name and size against the staged bytes before the
-# sentinel (Rev 9 M9)
-VERIFY="$(python3 - "$EXPECTED_SIZE" "garmin-archive-$DATE.age" "$UP_OUT" <<'PY'
-import json, sys
-size = int(sys.argv[1])
-want = sys.argv[2]
-try:
-    stack = [json.loads(sys.argv[3])]
-except ValueError:
-    stack = []
-found = {}
-while stack:
-    node = stack.pop()
-    if isinstance(node, dict):
-        # a gated preview envelope means nothing was committed: never bless it
-        if node.get("dry_run") is True or node.get("applied") is False:
-            continue
-        if "name" in node and "size" in node and not found:
-            found = node
-        stack.extend(node.values())
-    elif isinstance(node, list):
-        stack.extend(node)
-if found.get("name") == want and found.get("size") == size:
-    print("OK")
-else:
-    print("MISMATCH name=%r size=%r (expected %r/%d)"
-          % (found.get("name"), found.get("size"), want, size))
-PY
-)"
-if [ "$VERIFY" != "OK" ]; then
-  log "ERROR: upload verification failed: $VERIFY (local stamp kept: $STAMP)"
+  log "ERROR: giving up on the upload (local stamp kept: $STAMP)"
   rm -f -- "$STAGE" "$AGE_FILE"
   exit 1
 fi
