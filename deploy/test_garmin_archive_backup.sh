@@ -68,8 +68,13 @@ if mode == "relayfail":
     raise SystemExit(2)
 
 if action == "list":
+    recorded = os.environ.get("FAKE_ITEM_FILE", "")
+    found = []
+    if recorded and os.path.exists(recorded):
+        found = [json.load(open(recorded))]
     print(json.dumps({"success": True, "exit_code": 0,
-                      "data": {"count": 0, "total": 0, "items": []},
+                      "data": {"count": len(found), "total": len(found),
+                               "items": found},
                       "raw": None, "error": None}))
     raise SystemExit(0)
 
@@ -85,6 +90,29 @@ if action == "upload":
     path = arguments["params"]["path"]
     size = os.path.getsize(path)
     name = os.path.basename(path)
+    recorded = os.environ.get("FAKE_ITEM_FILE", "")
+    if mode == "draft_conflict":
+        print(json.dumps({"success": False, "exit_code": 4,
+                          "meaning": "ambiguous", "auth_required": False,
+                          "data": None,
+                          "raw": "Error: [HTTP 409] 2500: Draft revision "
+                                 "already exists for this link.\n",
+                          "error": None, "applied": False, "dry_run": False,
+                          "action": "upload"}))
+        raise SystemExit(0)
+    if mode == "fail_present":
+        # The bytes landed, the answer did not: record what the folder holds,
+        # carrying the 5324-byte framing overhead the live API adds.
+        if recorded:
+            with open(recorded, "w") as handle:
+                json.dump({"name": name, "size": size + 5324}, handle)
+        print(json.dumps({"success": False, "exit_code": 5,
+                          "meaning": "network-or-server-error",
+                          "auth_required": False, "data": None,
+                          "raw": "Error: Upload block 8: request failed\n",
+                          "error": None, "applied": False, "dry_run": False,
+                          "action": "upload"}))
+        raise SystemExit(0)
     preview = mode == "dryrun" or (mode == "dryrun_once" and attempt == 1)
     if preview:
         print(json.dumps({"success": True, "dry_run": True, "applied": False,
@@ -135,8 +163,9 @@ done
 run_backup() {  # run_backup <FAKE_MODE>
   local mode="$1"
   : >"$WORK/pipeline.log"
-  rm -f "$WORK/count"
+  rm -f "$WORK/count" "$WORK/listing-item.json"
   PATH="$WORK/bin:$PATH" FAKE_MODE="$mode" FAKE_COUNTER="$WORK/count" \
+    FAKE_ITEM_FILE="$WORK/listing-item.json" \
     GARMIN_UPLOAD_RETRY_SLEEP=0 bash "$BACKUP" >/dev/null 2>&1
   RC=$?
 }
@@ -190,6 +219,24 @@ run_backup relayfail
 assert_rc 1 "transport failure fails the nightly"
 assert_log "*upload failed via relay*connection refused*" "transport error quotes the relay"
 assert_log_lacks "UPLOADED" "no sentinel on transport failure"
+
+
+# 5. a failed answer whose bytes landed is accepted from the folder
+run_backup fail_present
+assert_rc 0 "post-commit failure is accepted"
+assert_log "*already off-host*PRESENT_SIZE=*" "the folder check is logged with the stored size"
+assert_log "*UPLOADED garmin-archive-$TODAY*" "sentinel written from the folder check"
+assert_log_lacks "retrying the upload" "no retry burned on a landed stamp"
+# the stub's counter holds the NEXT attempt number, so 2 means one upload
+if [ "$(cat "$WORK/count")" = 2 ]; then ok "one upload attempt only"; else no "one upload attempt only (count $(cat "$WORK/count"))"; fi
+
+# 6. a stuck draft revision is named and not retried a third time
+run_backup draft_conflict
+assert_rc 1 "draft conflict fails the nightly"
+assert_log "*Draft revision already exists*" "the raw conflict is logged"
+assert_log "*draft revision is stuck on the target*" "the operator note is logged"
+assert_log_lacks "UPLOADED" "no sentinel on a draft conflict"
+if [ "$(cat "$WORK/count")" = 3 ]; then ok "no third upload attempt"; else no "no third upload attempt (count $(cat "$WORK/count"))"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

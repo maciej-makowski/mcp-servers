@@ -28,6 +28,16 @@ Modes:
       call; exit 3 with the reason otherwise. Used to judge a gated
       action's result (the trash), whose rc is 0 even for a failed call.
 
+  present <json-file> <expected-name> <expected-size-bytes> [--slack N]
+      Prints PRESENT_SIZE=<bytes> and exits 0 when the folder already holds the
+      named stamp at (nearly) the expected size; exit 3 otherwise. This is the
+      post-commit question: an upload can fail AFTER the bytes landed, and a
+      failed attempt also leaves a server-side draft revision, so burning the
+      retry on a blind second upload answers HTTP 409 instead. The comparison
+      allows --slack bytes (default 65536): the stored item carries a small
+      constant encryption framing overhead over the local plaintext size
+      (observed 5324 bytes on the 2026-12 stamps).
+
   verify-upload <json-file> <expected-name> <expected-size-bytes>
       Prints nothing and exits 0 when the upload result names the expected
       object at the expected size; exit 3 with the reason otherwise. The
@@ -53,6 +63,7 @@ import sys
 PREFIX = "garmin-archive-"
 SUFFIX = ".age"
 STAMP_RE = re.compile(r"garmin-archive-(\d{4}-\d{2}-\d{2})\.age")
+PRESENT_SLACK_DEFAULT = 65536  # frames, not data: see present()
 KEEP_DAYS_DEFAULT = 14
 
 
@@ -250,6 +261,36 @@ def verify_upload(payload, want_name, want_size):
                             expected_size))
 
 
+def present(payload, want_name, want_size, slack=PRESENT_SLACK_DEFAULT):
+    """Return the stored size when the folder already holds the wanted stamp.
+
+    Raises ValueError with the reason when it does not. Size is compared with
+    a slack: Proton stores a few KiB of framing over the local plaintext size,
+    so an exact match would never hold (the listing is authoritative about the
+    object, the envelope is authoritative about the request).
+    """
+    listed = items(payload)
+    seen = []
+    for item in listed:
+        name = item.get("name")
+        if name != want_name:
+            if name:
+                seen.append(str(name))
+            continue
+        try:
+            size = int(str(item.get("size")))
+        except (TypeError, ValueError):
+            raise ValueError("item %r carries no usable size: %s"
+                             % (want_name, _snippet(item)))
+        if abs(size - want_size) > slack:
+            raise ValueError("item %r is %d bytes, expected %d (+-%d)"
+                             % (want_name, size, want_size, slack))
+        return size
+    raise ValueError("%r is not in the folder (%d item(s) listed: %s)"
+                     % (want_name, len(listed),
+                        ", ".join(seen[-5:]) if seen else "none"))
+
+
 def load(path):
     with open(path, encoding="utf-8") as handle:
         text = handle.read()
@@ -263,8 +304,10 @@ def load(path):
 USAGE = ("usage: garmin-drive-listing.py {newest|prune-refs|check} <json-file> "
          "[--keep-days N]\n"
          "       garmin-drive-listing.py verify-upload <json-file> "
-         "<expected-name> <expected-size-bytes>")
-MODES = ("newest", "prune-refs", "check", "verify-upload")
+         "<expected-name> <expected-size-bytes>\n"
+         "       garmin-drive-listing.py present <json-file> <expected-name> "
+         "<expected-size-bytes> [--slack N]")
+MODES = ("newest", "prune-refs", "check", "verify-upload", "present")
 
 
 def main(argv):
@@ -275,8 +318,20 @@ def main(argv):
     mode = args[0]
     positional = []
     keep_days = KEEP_DAYS_DEFAULT
+    slack = PRESENT_SLACK_DEFAULT
     index = 1
     while index < len(args):
+        if args[index] == "--slack":
+            if index + 1 >= len(args):
+                print("--slack needs an integer", file=sys.stderr)
+                return 2
+            try:
+                slack = int(args[index + 1])
+            except ValueError:
+                print("--slack needs an integer", file=sys.stderr)
+                return 2
+            index += 2
+            continue
         if args[index] == "--keep-days":
             if index + 1 >= len(args):
                 print("--keep-days needs an integer", file=sys.stderr)
@@ -290,12 +345,18 @@ def main(argv):
             continue
         positional.append(args[index])
         index += 1
-    want_positional = 3 if mode == "verify-upload" else 1
+    want_positional = 3 if mode in ("verify-upload", "present") else 1
     if len(positional) != want_positional:
         print(USAGE, file=sys.stderr)
         return 2
     if "--keep-days" in args and mode != "prune-refs":
         print("--keep-days applies to prune-refs only", file=sys.stderr)
+        return 2
+    if "--slack" in args and mode != "present":
+        print("--slack applies to present only", file=sys.stderr)
+        return 2
+    if slack < 0:
+        print("--slack must not be negative", file=sys.stderr)
         return 2
     if keep_days < 1:
         print("--keep-days must be at least 1 (refusing to prune live stamps)",
@@ -308,6 +369,10 @@ def main(argv):
             return 0
         if mode == "verify-upload":
             verify_upload(payload, positional[1], positional[2])
+            return 0
+        if mode == "present":
+            print("PRESENT_SIZE=%d" % present(payload, positional[1],
+                                             int(positional[2]), slack))
             return 0
         if mode == "newest":
             fields = newest(payload)

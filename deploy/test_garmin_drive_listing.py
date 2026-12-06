@@ -358,5 +358,68 @@ class VerifyUploadTests(unittest.TestCase):
         self.assertIn("verify-upload", proc.stderr)
 
 
+LISTING = {"success": True, "exit_code": 0, "meaning": "ok",
+           "data": {"count": 2, "total": 2, "items": [
+               {"name": "garmin-archive-2026-12-05.age", "size": 397158452},
+               {"name": "garmin-archive-2026-12-06.age", "size": 400953560},
+           ]}}
+WANT6 = "garmin-archive-2026-12-06.age"
+LOCAL6 = 400948236  # the local plaintext size; the stored item is 5324 larger
+
+
+class PresentTests(unittest.TestCase):
+    """Did the bytes land even though the upload said it failed?
+
+    A failed upload leaves a draft revision bound to the target link, so the
+    retry answers HTTP 409. Asking the folder is the only way to tell "failed
+    after commit" from "nothing landed".
+    """
+
+    def present(self, payload, name=WANT6, size=str(LOCAL6), extra=()):
+        return run("present", payload, (name, size, *extra))
+
+    def test_stored_item_matches_within_the_framing_overhead(self):
+        proc, fields = self.present(LISTING)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(fields["PRESENT_SIZE"], "400953560")
+
+    def test_exact_size_matches(self):
+        proc, _ = self.present(LISTING, size="400953560")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_zero_slack_rejects_the_framing_overhead(self):
+        proc, _ = self.present(LISTING, extra=("--slack", "0"))
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("expected", proc.stderr)
+
+    def test_size_beyond_the_slack_is_reported(self):
+        proc, _ = self.present(LISTING, size="1000")
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("is 400953560 bytes", proc.stderr)
+
+    def test_absent_stamp_lists_what_is_there(self):
+        proc, _ = self.present(LISTING, name="garmin-archive-2026-12-07.age")
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("is not in the folder", proc.stderr)
+        self.assertIn("2026-12-06", proc.stderr)
+
+    def test_empty_folder_is_reported(self):
+        proc, _ = self.present({"success": True, "data": {"items": []}})
+        self.assertEqual(proc.returncode, 3)
+        self.assertIn("none", proc.stderr)
+
+    def test_slack_is_rejected_elsewhere(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            json.dump(LISTING, handle)
+            path = handle.name
+        try:
+            proc = subprocess.run([sys.executable, HELPER, "newest", path,
+                                   "--slack", "1"], capture_output=True, text=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--slack applies to present only", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

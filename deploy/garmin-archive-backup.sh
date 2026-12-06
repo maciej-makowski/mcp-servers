@@ -137,6 +137,31 @@ STAGE="/srv/mcp_files/send/garmin-archive-$DATE.age"
 EXPECTED_SIZE=$(stat -c %s "$AGE_FILE")
 install -m 0644 "$AGE_FILE" "$STAGE" \
   || { log "ERROR: spool stage failed"; rm -f -- "$AGE_FILE"; exit 1; }
+# Ask the folder whether today's stamp is already there. A failed upload is
+# not proof that nothing landed (the failure can come after the bytes were
+# committed), and a failed attempt also leaves a server-side DRAFT revision,
+# so a blind retry answers HTTP 409 "Draft revision already exists" and can
+# never succeed. Checking the folder first turns that case into a success and
+# keeps the one retry for a transfer that really did not land.
+offhost_present() {  # sets PRESENT_DETAIL; 0 when the stamp is off-host
+  local listing
+  listing="$(mktemp /tmp/garmin-present.XXXXXX)" || {
+    PRESENT_DETAIL="cannot create a temp file"; return 1; }
+  if ! python3 "$RELAY_PY" '{"action":"list","params":{"dir":"/garmin-backups","limit":0}}' \
+       >"$listing" 2>/dev/null; then
+    PRESENT_DETAIL="the folder listing failed"
+    rm -f "$listing"
+    return 1
+  fi
+  if PRESENT_DETAIL="$(python3 "$DRIVE_HELPER" present "$listing" \
+       "garmin-archive-$DATE.age" "$EXPECTED_SIZE" 2>&1)"; then
+    rm -f "$listing"
+    return 0
+  fi
+  rm -f "$listing"
+  return 1
+}
+
 UPLOAD_ARGS="$(printf '{"action":"upload","params":{"path":"%s","dir":"/garmin-backups","if_exists":"replace"},"confirm":true}' "$STAGE")"
 # Verify through the shared helper (one implementation with the checker and
 # the prune) and retry once. Judging the envelope here by hand is what hid
@@ -165,6 +190,11 @@ while [ "$ATTEMPT" -le 2 ]; do
     log "ERROR: upload not verified (attempt $ATTEMPT/2): ${VERIFY_ERR:-could not read the relay output} (relay: ${UP_OUT:0:300})"
     [ -n "$UP_TMP" ] && rm -f "$UP_TMP"
   fi
+  if offhost_present; then
+    VERIFIED=1
+    log "upload was not confirmed but the stamp is already off-host: $PRESENT_DETAIL (treating it as uploaded)"
+    break
+  fi
   ATTEMPT=$((ATTEMPT + 1))
   if [ "$ATTEMPT" -le 2 ]; then
     log "retrying the upload in ${RETRY_SLEEP}s"
@@ -175,6 +205,14 @@ if [ "$VERIFIED" != 1 ]; then
   # §6.1 step 7: the local stamp survives; the missing UPLOADED line for
   # today is exactly what the 09:43 checker alarms on.
   log "ERROR: giving up on the upload (local stamp kept: $STAMP)"
+  case "$UP_OUT" in
+    *"Draft revision already exists"*)
+      # The failed attempt left a draft revision bound to the target link, so
+      # no repeat upload can succeed until Proton clears it (observed
+      # 2026-12-06: attempt 1 died mid-transfer, attempt 2 got HTTP 409 2500).
+      # Re-running later is the safe move; the local stamp is intact.
+      log "note: a draft revision is stuck on the target; re-run the pipeline later rather than retrying in place" ;;
+  esac
   rm -f -- "$STAGE" "$AGE_FILE"
   exit 1
 fi
