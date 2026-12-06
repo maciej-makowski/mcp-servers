@@ -412,7 +412,7 @@ def _piece_data(s: Store, family: str, cap: int, anchor: dt.date,
                 piece_start: dt.date, piece_end: dt.date) -> Any:
     """One envelope piece for [piece_start, piece_end], assembled from the
     canonical chunks covering it, honouring the freshness edge (§3.5)."""
-    today = dt.datetime.now().astimezone().date()
+    today = _today()
     out_data: Any = None
     saw_chunk = False
     for chunk_start, chunk_end in families.canonical_chunks(anchor, cap,
@@ -422,30 +422,24 @@ def _piece_data(s: Store, family: str, cap: int, anchor: dt.date,
         fetched_at = parse_ts(s.coverage_row(family, chunk_start, chunk_end))
         demand = _window_demands_refresh(family, s, max(piece_start, chunk_start),
                                          min(piece_end, chunk_end), today)
-        if demand and (fetched_at is None
-                       or _seconds_since(fetched_at) > TTL_SECONDS):
+        window = ranges.fetch_window(chunk_start, chunk_end, today)
+        if window is None:
+            # Wholly in the future: nothing to fetch and nothing worth
+            # recording, so serve the empty shape without a write.
+            if raw is None:
+                raw = []
+        elif demand and (fetched_at is None
+                         or _seconds_since(fetched_at) > TTL_SECONDS):
             # Freshness edge (§3.5): re-fetch the WHOLE canonical chunk
-            # (TTL-collapsed), atomically replace it, re-derive its perday
-            # files, update coverage and daily_records — §3.2's invariant is
-            # untouched: every ranged write stays canonical.
-            refetched = _cached_call(
-                ("store_chunk", family, chunk_start.isoformat(), chunk_end.isoformat()),
-                family,
-                lambda cs=chunk_start, ce=chunk_end: _client().fetch_ranged_archive(
-                    family, cs, ce))
-            s.write_ranged_chunk(family, chunk_start, chunk_end, refetched)
-            raw = refetched
+            # (TTL-collapsed, clipped to today), atomically replace it,
+            # re-derive its perday files, update coverage and daily_records —
+            # §3.2's invariant is untouched: every ranged write stays canonical.
+            raw = _fetch_chunk(s, family, chunk_start, chunk_end, window)
             fetched_at = parse_ts(s.coverage_row(family, chunk_start, chunk_end))
-        if raw is None:
+        elif raw is None:
             # Store miss: fetch the missing canonical chunk live (write-
             # through), then serve from the store (§3.5 on-miss cell).
-            refetched = _cached_call(
-                ("store_chunk", family, chunk_start.isoformat(), chunk_end.isoformat()),
-                family,
-                lambda cs=chunk_start, ce=chunk_end: _client().fetch_ranged_archive(
-                    family, cs, ce))
-            s.write_ranged_chunk(family, chunk_start, chunk_end, refetched)
-            raw = refetched
+            raw = _fetch_chunk(s, family, chunk_start, chunk_end, window)
         if out_data is None:
             out_data = raw
         else:
@@ -453,8 +447,6 @@ def _piece_data(s: Store, family: str, cap: int, anchor: dt.date,
             out_data = merged if merged is not None else out_data
     if not saw_chunk:
         raise StoreError("no canonical chunk covers this window")
-    if out_data is None:
-        raise StoreError("no data assembled for this window")
     if (piece_start, piece_end) == families.chunk_for_day(anchor, cap, piece_start):
         return out_data  # piece == canonical chunk: the API's own bytes
     sliced = slice_data(out_data, piece_start, piece_end)
@@ -483,6 +475,29 @@ def _chunk_raw(s: Store, family: str, chunk_start: dt.date, chunk_end: dt.date) 
         return s.read_json(s.raw_path(family, chunk_start, chunk_end))
     except StoreError:
         return None
+
+
+def _fetch_chunk(s: Store, family: str, chunk_start: dt.date,
+                 chunk_end: dt.date, window: tuple[dt.date, dt.date]) -> Any:
+    """Fetch one canonical chunk live and write it through.
+
+    The upstream window is clipped at today; the store always keeps the chunk
+    under its canonical boundaries. The cache holds only the upstream payload
+    and the write happens on every call, so a cache hit can never leave the
+    chunk file missing.
+    """
+    fetch_start, fetch_end = window
+    data = _cached_call(
+        ("store_chunk", family, chunk_start.isoformat(), chunk_end.isoformat()),
+        family,
+        lambda: _client().fetch_ranged_archive(family, fetch_start, fetch_end))
+    if data is None:
+        # never store a null payload: a coverage row claiming it would hide the
+        # fact that nothing was fetched for the window
+        raise StoreError(f"upstream returned no payload for {family} "
+                         f"{chunk_start}..{chunk_end}")
+    s.write_ranged_chunk(family, chunk_start, chunk_end, data)
+    return data
 
 
 def _window_demands_refresh(family: str, s: Store, from_day: dt.date, to_day: dt.date,
@@ -524,6 +539,10 @@ def _seconds_since(ts: dt.datetime | None) -> float:
 
 def _daily_perday(family: str, start: dt.date, end: dt.date) -> dict[str, Any]:
     tools = _tools()
+    today = _today()
+    end = min(end, today)          # no per-day endpoint serves a future day
+    if end < start:
+        return {"days": [], "present": False}
     days = (end - start).days + 1
     if days > ranges.GARMIN_MAX_PERDAY_FANOUT_DAYS:
         raise ValueError(
@@ -531,7 +550,7 @@ def _daily_perday(family: str, start: dt.date, end: dt.date) -> dict[str, Any]:
             f"{ranges.GARMIN_MAX_PERDAY_FANOUT_DAYS} days per request (requested {days})")
     s = _store()
     assert s is not None
-    today = dt.datetime.now().astimezone().date()
+    today = _today()
     pieces = []
     for offset in range(days):
         day = start + dt.timedelta(days=offset)
@@ -573,7 +592,7 @@ def trend(family: str, weeks: int) -> dict[str, Any]:
     start = end - dt.timedelta(days=weeks * 7 - 1)
     s = _store()
     assert s is not None
-    today = dt.datetime.now().astimezone().date()
+    today = _today()
     records: list[dict[str, Any]] = []
     day = start
     while day <= end:
@@ -635,6 +654,7 @@ def status_block(now: dt.datetime | None = None) -> dict[str, Any] | None:
             days = s.daily_rows(family)
             if days:
                 coverage[family] = {"chunks": len(days), "holes": 0,
+                                    "off_grid": 0,
                                     "range": [days[0][0], days[-1][0]]}
         block["coverage"] = coverage
         block["last_sync"] = s.last_sync_per_family()

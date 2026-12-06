@@ -57,7 +57,10 @@ def era_script(era_start: dt.date, era_end: dt.date):
 EMPTY_ERA = (dt.date(9999, 9, 9), dt.date(9999, 9, 9))
 
 
-def test_budget_aborts_cleanly_and_resumes(tmp_path, clean_state):
+def test_budget_aborts_cleanly_and_resumes(tmp_path, clean_state, monkeypatch):
+    # Ranged fetches are clipped to today, so a drifting clock would turn the
+    # second chunk into a no-op and the budget assertion would prove nothing.
+    monkeypatch.setattr(sync, "local_today", lambda: dt.date(2027, 1, 10))
     fake = FakeClient()
     store = make_store(tmp_path, anchor=DAY)
     eng = engine(store, fake, max_calls=1)
@@ -276,23 +279,36 @@ def test_sparse_probe_sets_global_anchor_at_min(tmp_path, clean_state):
 
 
 def test_preera_404_recorded_as_empty_marker(tmp_path, clean_state):
+    """A 4xx on a historical chunk becomes an empty-chunk marker, but only
+    once a probe of the same window confirms there are no records."""
     fake = FakeClient()
     clock = FakeClock()
     store = make_store(tmp_path, anchor=DAY)
     today = sync.local_today()
     old_end = today - dt.timedelta(days=90)
     old_start = old_end - dt.timedelta(days=27)
-    fake.ranged_script["hrv"] = [FakeStatusException(404)]
+
+    def script(family, start, end):
+        if start == old_start and end == old_end:
+            raise FakeStatusException(404)      # the wide window is refused
+        return []                               # the window really is empty
+
+    fake.ranged_script["hrv"] = script
     eng = engine(store, fake, clock=clock, max_calls=10)
     eng._fetch_ranged_unit("hrv", old_start, old_end)
     # marker: empty-array file + coverage row + sync_log note, NOT a family error
     assert store.read_json(store.raw_path("hrv", old_start, old_end)) == []
     assert store.coverage_row("hrv", old_start, old_end) is not None
     assert "hrv" not in fake.family_errors
+    # the probe really ran, over every slice of the same window
+    assert len(fake.ranged_calls) == len(sync._probe_slices(old_start, old_end)) + 1
+    for _family, probe_start, probe_end in fake.ranged_calls[1:]:
+        assert old_start <= dt.date.fromisoformat(probe_start)
+        assert dt.date.fromisoformat(probe_end) <= old_end
     # the trailing chunk (end >= today) keeps real error semantics
     trailing_start = today - dt.timedelta(days=5)
     fake.ranged_script["hrv"] = [FakeStatusException(404)]
-    with pytest.raises(FakeStatusException):
+    with pytest.raises(sync.UpstreamFailure):
         eng._fetch_ranged_unit("hrv", trailing_start, today)
 
 
@@ -676,3 +692,360 @@ def test_heartbeat_is_written_and_persisted(tmp_path, clean_state):
     assert heartbeat["phase"] == "idle" and heartbeat["tick_at"] is not None
     on_disk = json.loads((store.root / "state" / "sync-state.json").read_text())
     assert on_disk["heartbeat"]["tick_at"] == heartbeat["tick_at"]
+
+
+# ------------------------------------------------ ranged cap + grid hygiene
+
+PINNED_TODAY = dt.date(2027, 1, 10)
+
+
+def test_ranged_fetch_is_clipped_to_today(tmp_path, clean_state, monkeypatch):
+    """A canonical chunk can end in the future; the upstream call may not."""
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, fake)
+    chunk_start = PINNED_TODAY - dt.timedelta(days=5)
+    chunk_end = chunk_start + dt.timedelta(days=27)     # one 28-day chunk
+    eng._fetch_ranged_unit("stress", chunk_start, chunk_end)
+    assert fake.ranged_calls == [
+        ("stress", chunk_start.isoformat(), PINNED_TODAY.isoformat())]
+    # stored under the CANONICAL boundaries, so the grid stays intact
+    assert store.coverage_row("stress", chunk_start, chunk_end) is not None
+
+
+def test_historical_400_over_a_window_with_data_is_a_family_error(
+        tmp_path, clean_state, monkeypatch):
+    """The shipped bug's shape: a wide window 400s while the same days read
+    fine in a narrow one. That rejection is a parameter fault, and the
+    pre-era marker must not turn it into a coverage row claiming emptiness."""
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    chunk_start = DAY
+    chunk_end = DAY + dt.timedelta(days=27)
+
+    def script(family, start, end):
+        if (end - start).days > 6:
+            raise FakeStatusException(400)          # too wide for the family
+        return [{"calendarDate": start.isoformat(),
+                 "values": {"overallStressLevel": 20}}]
+
+    fake.ranged_script["stress"] = script
+    eng = engine(store, fake)
+    with pytest.raises(sync.UpstreamFailure):
+        eng._fetch_ranged_unit("stress", chunk_start, chunk_end)
+    assert store.coverage_row("stress", chunk_start, chunk_end) is None
+    assert not store.raw_path("stress", chunk_start, chunk_end).exists()
+    assert "stress" in fake.family_errors
+
+
+def test_historical_400_with_an_empty_window_keeps_the_pre_era_marker(
+        tmp_path, clean_state, monkeypatch):
+    """The legit pre-era case: a wide window 400s and a narrow read of the
+    same days succeeds with no records, so the chunk really is empty."""
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    chunk_start = DAY
+    chunk_end = DAY + dt.timedelta(days=27)
+
+    def script(family, start, end):
+        if (end - start).days > 6:
+            raise FakeStatusException(400)
+        return []
+
+    fake.ranged_script["stress"] = script
+    eng = engine(store, fake)
+    eng._fetch_ranged_unit("stress", chunk_start, chunk_end)
+    assert store.coverage_row("stress", chunk_start, chunk_end) is not None
+    assert store.read_json(store.raw_path("stress", chunk_start, chunk_end)) == []
+    assert "stress" not in fake.family_errors
+
+
+def test_offgrid_chunks_are_dropped_on_a_cap_change(tmp_path, clean_state):
+    """A cap change re-partitions the grid: the old rows can never be read
+    again, so an EMPTY one goes. One that carries data stays, because a
+    wrong cap must not be able to delete the archive."""
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    empty_old = (DAY, DAY + dt.timedelta(days=29))                  # 30-day grid
+    data_old = (DAY + dt.timedelta(days=30), DAY + dt.timedelta(days=59))
+    store.write_ranged_chunk("stress", empty_old[0], empty_old[1], [])
+    store.write_ranged_chunk("stress", data_old[0], data_old[1],
+                             [{"calendarDate": data_old[0].isoformat(), "v": 1}])
+    eng = engine(store, fake)
+    eng.state["ranged_grid"] = {"stress": {"cap": 30, "anchor": DAY.isoformat()}}
+    eng._drop_offgrid_chunks()
+    assert store.coverage_row("stress", *empty_old) is None
+    assert not store.raw_path("stress", *empty_old).exists()
+    assert store.coverage_row("stress", *data_old) is not None
+    assert store.raw_path("stress", *data_old).exists()
+    assert eng.state["ranged_grid"]["stress"] == {"cap": 28,
+                                                  "anchor": DAY.isoformat()}
+
+
+def test_offgrid_pass_runs_once_per_cap(tmp_path, clean_state):
+    """Second nightly with the same caps must not re-scan (and must not
+    re-delete the data-carrying off-grid chunk it deliberately kept)."""
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    data_old = (DAY, DAY + dt.timedelta(days=29))
+    store.write_ranged_chunk("stress", *data_old,
+                             [{"calendarDate": DAY.isoformat(), "v": 1}])
+    eng = engine(store, fake)
+    eng._drop_offgrid_chunks()
+    calls = {"n": 0}
+    original = store.drop_offgrid_chunks
+
+    def counting(*a, **kw):
+        calls["n"] += 1
+        return original(*a, **kw)
+
+    store.drop_offgrid_chunks = counting
+    eng._drop_offgrid_chunks()
+    assert calls["n"] == 0
+
+
+def test_historical_400_with_data_later_in_the_window_is_a_family_error(
+        tmp_path, clean_state, monkeypatch):
+    """The era-edge shape: the head of the chunk is empty but a later slice
+    carries data. The window is not empty, so the pre-era marker must not be
+    written - a head-only probe would get this exactly wrong."""
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    chunk_start = DAY
+    chunk_end = DAY + dt.timedelta(days=27)
+    era_start = DAY + dt.timedelta(days=14)
+
+    def script(family, start, end):
+        if (end - start).days > 6:
+            raise FakeStatusException(400)       # too wide for the family
+        if start < era_start:
+            return []                            # pre-era: genuinely empty
+        return [{"calendarDate": start.isoformat(),
+                 "values": {"overallStressLevel": 25}}]
+
+    fake.ranged_script["stress"] = script
+    eng = engine(store, fake)
+    with pytest.raises(sync.UpstreamFailure):
+        eng._fetch_ranged_unit("stress", chunk_start, chunk_end)
+    assert store.coverage_row("stress", chunk_start, chunk_end) is None
+
+
+def test_probe_slices_cover_the_whole_window_including_the_tail():
+    start, end = dt.date(2026, 11, 4), dt.date(2026, 12, 1)      # 28 days
+    slices = sync._probe_slices(start, end)
+    assert len(slices) == 4
+    assert slices[0][0] == start and slices[-1][1] == end
+    for one, two in zip(slices, slices[1:]):
+        assert (two[0] - one[1]).days == 1                      # contiguous
+    assert all(min((e - s).days + 1, sync.PRE_ERA_PROBE_DAYS) ==
+               (e - s).days + 1 for s, e in slices)
+
+
+def test_probe_slice_width_fits_every_family_cap():
+    from garmin_mcp.ranges import RANGED_FAMILY_CAPS
+    assert sync.PRE_ERA_PROBE_DAYS <= min(RANGED_FAMILY_CAPS.values())
+
+
+# ------------------------------------------- failure isolation and the grid pass
+
+def test_stage3_completes_when_a_chunk_is_refused(tmp_path, clean_state, monkeypatch):
+    """One permanently refused chunk must not stall stage 3 for ever: the
+    nightly's weekly verify and gap pass hang off it finishing."""
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+
+    def script(family, start, end):
+        raise FakeStatusException(400)          # stress refuses every window
+
+    fake.ranged_script["stress"] = script
+    eng = engine(store, fake, max_calls=2000)
+    eng._stage_ranged()
+    assert 3 in eng.state["backfill"]["stages_complete"]
+    assert "stress" in fake.family_errors
+
+
+def test_one_refused_chunk_does_not_abandon_the_rest_of_the_family(
+        tmp_path, clean_state, monkeypatch):
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    first = DAY
+    second_start, second_end = DAY + dt.timedelta(days=28), DAY + dt.timedelta(days=55)
+
+    def script(family, start, end):
+        if start == first:
+            raise FakeStatusException(400)
+        return []
+
+    fake.ranged_script["stress"] = script
+    eng = engine(store, fake, max_calls=2000)
+    eng._stage_ranged()
+    # the second chunk of the same family still landed
+    assert store.coverage_row("stress", second_start, second_end) is not None
+
+
+def test_a_refused_unit_does_not_absent_mark_the_family(tmp_path, clean_state):
+    """One refused window is no evidence a family is gone: the rest of the
+    grid must keep syncing (absent-marking silences the family for a week)."""
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, FakeClient())
+    exc = FakeStatusException(400)
+    for _ in range(4):
+        eng._failed_families = set()
+        eng._chunk_failure("stress", exc, DAY, DAY)
+    assert "stress" not in eng.state["absent_families"]
+
+
+def test_stage4_completes_with_one_refused_day(tmp_path, clean_state, monkeypatch):
+    """A refused per-day unit must not freeze stage 4: weekly verify and the
+    gap pass hang off the backfill finishing."""
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    refused = DAY + dt.timedelta(days=1)
+
+    def perday_script(family, day):
+        if day == refused:
+            raise FakeStatusException(400)
+        return {"v": 1}
+
+    for family in sync.families.PERDAY_FAMILIES_ARCHIVE:
+        fake.perday_script[family] = perday_script
+    eng = engine(store, fake, max_calls=4000)
+    eng._stage_perday()
+    assert 4 in eng.state["backfill"]["stages_complete"]
+    # the refused day is left for the next fire, the rest landed
+    assert store.has_daily_row("spo2", DAY)
+    assert not store.has_daily_row("spo2", refused)
+
+
+def test_stage_points_isolates_a_refused_point(tmp_path, clean_state):
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+    fake.point_script["hr_zones"] = [FakeStatusException(404)]
+    eng = engine(store, fake, max_calls=10)
+    eng._stage_points()          # must not raise
+    assert store.point_path("profile_settings").exists()
+    assert "point:hr_zones" in fake.family_errors
+
+
+def test_probe_control_flow_exceptions_are_not_swallowed(tmp_path, clean_state,
+                                                         monkeypatch):
+    """A probe that hits the budget or a shutdown must not be relabelled as a
+    family error."""
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=DAY)
+
+    def script(family, start, end):
+        if (end - start).days > 6:
+            raise FakeStatusException(400)
+        raise sync.BudgetExhausted("run budget spent")
+
+    fake.ranged_script["stress"] = script
+    eng = engine(store, fake)
+    with pytest.raises(sync.BudgetExhausted):
+        eng._fetch_ranged_unit("stress", DAY, DAY + dt.timedelta(days=27))
+
+
+def test_grid_pass_reruns_when_the_anchor_changes(tmp_path, clean_state):
+    """A re-probed anchor re-partitions the grid, so the marker carries it."""
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, FakeClient())
+    eng.state["ranged_grid"] = {
+        fs.name: {"cap": fs.cap_days, "anchor": DAY.isoformat()}
+        for fs in sync.families.RANGED_FAMILIES
+    }
+    calls = {"n": 0}
+    original = store.drop_offgrid_chunks
+
+    def counting(family, cap, anchor):
+        calls["n"] += 1
+        return original(family, cap, anchor)
+
+    store.drop_offgrid_chunks = counting
+    eng._drop_offgrid_chunks()
+    assert calls["n"] == 0                        # same caps, same anchor
+    eng.state["ranged_grid"]["stress"] = {"cap": 28, "anchor": "2020-01-01"}
+    eng._drop_offgrid_chunks()
+    assert calls["n"] == 1                        # only the moved family
+
+
+def test_a_drop_requeues_a_finished_stage3(tmp_path, clean_state):
+    """If stage 3 had already completed, the grid it completed against is
+    gone: without a requeue the family is never refetched."""
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, FakeClient())
+    store.write_ranged_chunk("stress", DAY, DAY + dt.timedelta(days=29), [])
+    eng.state["backfill"]["stages_complete"] = [1, 2, 3]
+    eng.state["backfill"]["state"] = "complete"
+    eng.state["ranged_grid"] = {"stress": {"cap": 30, "anchor": DAY.isoformat()}}
+    eng._drop_offgrid_chunks()
+    assert 3 not in eng.state["backfill"]["stages_complete"]
+    assert eng.state["backfill"]["state"] == "running"
+
+
+def test_legacy_integer_grid_marker_still_triggers_the_drop(tmp_path, clean_state):
+    """The live box holds the pre-fix marker shape (a bare cap), so the first
+    nightly after the upgrade must still re-partition."""
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, FakeClient())
+    off_start, off_end = DAY, DAY + dt.timedelta(days=29)
+    store.write_ranged_chunk("stress", off_start, off_end, [])
+    eng.state["ranged_grid"] = {"stress": 30}          # legacy integer form
+    eng._drop_offgrid_chunks()
+    assert store.coverage_row("stress", off_start, off_end) is None
+    assert eng.state["ranged_grid"]["stress"] == {"cap": 28,
+                                                  "anchor": DAY.isoformat()}
+
+
+def test_the_era_probe_never_asks_for_a_future_window(tmp_path, clean_state,
+                                                      monkeypatch):
+    """The probe tiles the CURRENT year; now that the client clips, an
+    unbounded tile would raise and cost the family its whole era."""
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    store = make_store(tmp_path, anchor=None)
+    fake.ranged_script["steps"] = []
+    eng = engine(store, fake, max_calls=800)
+    fmt = dt.date.fromisoformat
+    eng._probe_family_era("steps")             # must not raise
+    assert fake.ranged_calls
+    for _family, start, end in fake.ranged_calls:
+        assert fmt(start) <= PINNED_TODAY
+        assert fmt(end) <= PINNED_TODAY
+    assert "steps" not in fake.family_errors
+
+
+def test_a_new_run_resets_the_failure_note_dedupe(tmp_path, clean_state):
+    """The dedupe is per run, so the guard must clear it: otherwise a family
+    that fails every night stops being reported after the first one."""
+    store = make_store(tmp_path, anchor=DAY)
+    eng = engine(store, FakeClient())
+    eng._chunk_failure("stress", FakeStatusException(400))
+    assert eng._failed_families == {"stress"}
+    with eng._guarded_run("sweep"):
+        pass
+    # assert OUTSIDE the guard: _Guard.__exit__ swallows exceptions raised in
+    # its body, so an assertion in there can never fail the test
+    assert eng._failed_families == set()
+
+
+def test_probe_window_reads_a_local_value_error_as_no_data(tmp_path, clean_state,
+                                                           monkeypatch):
+    """A window that starts after today is refused by the client's own clip -
+    a local validation error, not a family fault. It must not record a family
+    error or raise UpstreamFailure (the sparse probe would lose the family)."""
+    monkeypatch.setattr(sync, "local_today", lambda: PINNED_TODAY)
+    fake = FakeClient()
+    fake.ranged_script["steps"] = [
+        ValueError("window starts in the future (2099-01-01 > today 2027-01-10)")]
+    store = make_store(tmp_path, anchor=None)
+    eng = engine(store, fake, max_calls=10)
+    assert eng._probe_window("steps", PINNED_TODAY + dt.timedelta(days=1)) is False
+    assert "steps" not in fake.family_errors

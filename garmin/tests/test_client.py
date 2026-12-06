@@ -218,3 +218,67 @@ def test_family_error_recording():
     assert "ts" in errs["steps"] and errs["steps"]["error"] == "HTTP 429"
     gclient.record_family_ok("steps")
     assert gclient.family_errors() == {}
+
+
+# --- the fetch clip (the one place no caller can bypass) ---------------------
+
+def test_fetch_ranged_clips_a_future_end(monkeypatch):
+    calls = []
+
+    class C(FakeApiClient):
+        def get_daily_steps(self, s, e):
+            calls.append((s, e))
+            return []
+
+    monkeypatch.setattr(gclient, "api_client_cls", C)
+    today = dt.date.today()
+    gclient.fetch_ranged("steps", today - dt.timedelta(days=3), today + dt.timedelta(days=5))
+    assert calls == [(today - dt.timedelta(days=3), today)]
+
+
+def test_fetch_ranged_archive_clips_a_future_end(monkeypatch):
+    calls = []
+
+    class C(FakeApiClient):
+        def get_daily_steps(self, s, e):
+            calls.append((s, e))
+            return []
+
+    monkeypatch.setattr(gclient, "api_client_cls", C)
+    today = dt.date.today()
+    gclient.fetch_ranged_archive("steps", today - dt.timedelta(days=3),
+                                 today + dt.timedelta(days=5))
+    assert calls == [(today - dt.timedelta(days=3), today)]
+
+
+def test_fetch_ranged_refuses_a_wholly_future_window(monkeypatch):
+    monkeypatch.setattr(gclient, "api_client_cls", FakeApiClient)
+    today = dt.date.today()
+    with pytest.raises(ValueError):
+        gclient.fetch_ranged("steps", today + dt.timedelta(days=1),
+                             today + dt.timedelta(days=3))
+
+
+def test_fetch_perday_refuses_a_future_day(monkeypatch):
+    monkeypatch.setattr(gclient, "api_client_cls", FakeApiClient)
+    with pytest.raises(ValueError):
+        gclient.fetch_perday("spo2", dt.date.today() + dt.timedelta(days=1))
+    with pytest.raises(ValueError):
+        gclient.fetch_perday_archive("spo2", dt.date.today() + dt.timedelta(days=1))
+
+
+def test_a_tiny_non_empty_chunk_is_not_deleted_as_empty(tmp_path):
+    """The drop's small-file shortcut must not mistake real data for []."""
+    from garmin_mcp.store import Store
+    store = Store(tmp_path / "s")
+    store.ensure_dirs()
+    anchor = dt.date(2026, 11, 10)
+    store.set_meta("anchor", anchor.isoformat())
+    off = (anchor, anchor + dt.timedelta(days=29))
+    path = store.raw_path("stress", off[0], off[1])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"[[1,2]]")                      # 7 bytes, real data
+    store.record_coverage("stress", off[0], off[1], 7, "2026-11-11T00:00:00+00:00")
+    result = store.drop_offgrid_chunks("stress", 28, anchor)
+    assert result == {"dropped": 0, "kept": 1, "unreadable": 0}
+    assert path.exists()

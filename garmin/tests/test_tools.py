@@ -279,3 +279,14 @@ def test_api_status_reports_family_errors(monkeypatch):
         assert out["families"]["sleep"]["error"] == "boom"
     finally:
         client.record_family_ok("sleep")
+
+
+def test_live_per_day_request_is_clamped_at_today(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tools.dt, "date", FakeDate)
+    monkeypatch.setattr(client, "fetch_perday",
+                        lambda family, day: calls.append((family, day)) or [])
+    out = tools.daily((NOW + dt.timedelta(days=1)).isoformat(),
+                      (NOW + dt.timedelta(days=3)).isoformat(), families="spo2")
+    assert out["families"]["spo2"] == {"days": [], "present": False}
+    assert calls == []

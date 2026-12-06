@@ -191,6 +191,12 @@ def _fetch_family_ranged(
 
 
 def _fetch_family_perday(family: str, start: dt.date, end: dt.date) -> dict[str, Any]:
+    # clamp first, then measure: the fan-out guard must see the range that will
+    # actually be fetched, or an all-future request errors here and returns
+    # empty from the store path for the same input
+    end = min(end, dt.date.today())     # no per-day endpoint serves a future day
+    if end < start:
+        return {"days": [], "present": False}
     days = (end - start).days + 1
     if days > ranges.GARMIN_MAX_PERDAY_FANOUT_DAYS:
         raise ValueError(
