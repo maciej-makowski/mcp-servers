@@ -145,11 +145,15 @@ def test_daily_weight_subwindow_falls_back_live(tmp_path, clean_tools, fake):
     assert len(live_calls) == 1  # served live, store untouched for it
 
 
-def test_daily_miss_fetches_canonical_chunk_write_through(tmp_path, clean_tools, fake):
+def test_daily_miss_fetches_canonical_chunk_write_through(tmp_path, clean_tools, fake,
+                                                         monkeypatch):
     """§3.5 on-miss: the store fetches the missing CANONICAL chunk (not the
-    request piece) and serves the request from the store."""
+    request piece), clipped at today, and serves the request from the store."""
     store = make_store(tmp_path, anchor=STEP_START)
-    today = dt.date.today()
+    # a fixed mid-chunk day: with the real clock this assertion only tests the
+    # clip on 27 days out of 28, and passes on the unclipped code on the 28th
+    today = dt.date(2026, 12, 6)
+    monkeypatch.setattr(readpath, "_today", lambda: today)
     readpath.reset_for_tests(store, "read_through")
     fake.ranged_script["steps"] = [[
         {"calendarDate": (today - dt.timedelta(days=1)).isoformat(),
@@ -166,7 +170,10 @@ def test_daily_miss_fetches_canonical_chunk_write_through(tmp_path, clean_tools,
     assert fam == "steps"
     from garmin_mcp.families import chunk_for_day
     canonical = chunk_for_day(STEP_START, 28, today)
-    assert (cs, ce) == (canonical[0].isoformat(), canonical[1].isoformat())
+    assert cs == canonical[0].isoformat()
+    # the fetch is clipped at today: a canonical chunk may end in the future,
+    # and no endpoint has data for a day that has not happened
+    assert ce == min(canonical[1], today).isoformat()
     assert store.coverage_row("steps", canonical[0], canonical[1]) is not None
 
 
@@ -577,3 +584,45 @@ def test_off_mode_has_no_store_block_and_no_sync(tmp_path, clean_tools, fake,
     status = tools.api_status()
     assert "store" not in status
     assert status["mode"] == "live-read-v1"
+
+
+def test_per_day_request_is_clamped_at_today(tmp_path, clean_tools, fake, monkeypatch):
+    store = make_store(tmp_path, anchor=STEP_START)
+    readpath.reset_for_tests(store, "read_through")
+    today = dt.date(2026, 12, 6)
+    monkeypatch.setattr(readpath, "_today", lambda: today)
+    out = tools.daily((today + dt.timedelta(days=1)).isoformat(),
+                      (today + dt.timedelta(days=3)).isoformat(), families="spo2")
+    assert out["families"]["spo2"] == {"days": [], "present": False}
+    assert fake.perday_calls == []
+
+
+def test_a_stored_chunk_in_the_future_is_served_as_stored(tmp_path, clean_tools, fake,
+                                                          monkeypatch):
+    """A future-only chunk cannot be fetched, but if the store holds one the
+    read must serve it rather than clobber it with an empty payload."""
+    today = dt.date(2026, 12, 6)
+    anchor = today + dt.timedelta(days=1)
+    chunk_end = anchor + dt.timedelta(days=27)
+    store = make_store(tmp_path, anchor=anchor)
+    seed_ranged_chunk(store, "steps", anchor, chunk_end,
+                      [{"calendarDate": anchor.isoformat(), "totalSteps": 7}])
+    readpath.reset_for_tests(store, "read_through")
+    monkeypatch.setattr(readpath, "_today", lambda: today)
+    out = tools.daily(anchor.isoformat(),
+                      (anchor + dt.timedelta(days=2)).isoformat(), families="steps")
+    assert out["families"]["steps"]["present"] is True
+    assert out["families"]["steps"]["chunks"][0]["data"][0]["totalSteps"] == 7
+    assert fake.ranged_calls == []
+
+
+def test_a_null_upstream_payload_is_never_stored(tmp_path, clean_tools, fake):
+    store = make_store(tmp_path, anchor=STEP_START)
+    readpath.reset_for_tests(store, "read_through")
+    fake.ranged_script["steps"] = [None]
+    with pytest.raises(readpath.StoreError):
+        readpath._fetch_chunk(store, "steps", STEP_START,
+                              STEP_START + dt.timedelta(days=27),
+                              (STEP_START, STEP_START + dt.timedelta(days=27)))
+    assert store.coverage_row("steps", STEP_START,
+                              STEP_START + dt.timedelta(days=27)) is None

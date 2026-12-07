@@ -107,6 +107,16 @@ def has_data(data: Any) -> bool:
     return data is not None and data != [] and data != {}
 
 
+def _on_grid(anchor: dt.date, cap_days: int, chunk_start: dt.date,
+             chunk_end: dt.date) -> bool:
+    """Is [chunk_start, chunk_end] a canonical chunk of the current grid?"""
+    if cap_days < 1 or chunk_end < chunk_start:
+        return False
+    offset = (chunk_start - anchor).days
+    return (offset >= 0 and offset % cap_days == 0
+            and (chunk_end - chunk_start).days == cap_days - 1)
+
+
 def record_date(record: Any) -> dt.date | None:
     """Pull the calendar date out of a day record, tolerating key variants."""
     if not isinstance(record, dict):
@@ -497,6 +507,110 @@ class Store:
             (family, chunk_start.isoformat(), chunk_end.isoformat(), fetched_at, byte_size),
         )
 
+    def delete_coverage(self, family: str, chunk_start: dt.date,
+                        chunk_end: dt.date) -> None:
+        self._execute(
+            "DELETE FROM coverage WHERE family = ? AND chunk_start = ? AND chunk_end = ?",
+            (family, chunk_start.isoformat(), chunk_end.isoformat()),
+        )
+
+    def drop_offgrid_chunks(self, family: str, cap_days: int,
+                            anchor: dt.date) -> dict[str, int]:
+        """Remove raw chunks + derived rows that left the canonical grid.
+
+        A cap change re-partitions the grid, so a chunk written under the old
+        cap can never be read again - yet it still counts towards coverage.
+        An EMPTY one is dropped here; one that carries data, and one that
+        cannot be read at all, are KEPT and counted, because a wrongly edited
+        cap (or a corrupt file) must never be able to delete the archive.
+        Returns {"dropped": n, "kept": n, "unreadable": n}.
+        """
+        dropped: list[tuple[dt.date, dt.date]] = []
+        kept = 0
+        unreadable = 0
+        for _family, cs_raw, ce_raw, _ts in self.coverage_rows(family):
+            try:
+                chunk_start = dt.date.fromisoformat(cs_raw)
+                chunk_end = dt.date.fromisoformat(ce_raw)
+            except ValueError:
+                unreadable += 1          # a malformed row is not ours to delete
+                continue
+            if _on_grid(anchor, cap_days, chunk_start, chunk_end):
+                continue
+            path = self.raw_path(family, chunk_start, chunk_end)
+            exists = path.exists()
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = -1
+            if 0 < size <= 8:
+                # the common empty payloads are tiny; any other tiny file is
+                # real data and gets parsed like everything else
+                try:
+                    blob = path.read_bytes().strip()
+                except OSError:
+                    blob = b""
+                if blob in (b"[]", b"{}", b"null", b""):
+                    data = []
+                else:
+                    try:
+                        data = self.read_json(path)
+                    except StoreError:
+                        data = None
+            else:
+                try:
+                    data = self.read_json(path)
+                except StoreError:
+                    data = None
+            if exists and data is None:
+                unreadable += 1          # corrupt or permission-blocked: keep it
+                continue
+            if has_data(data):
+                kept += 1
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                unreadable += 1
+                continue
+            self.delete_coverage(family, chunk_start, chunk_end)
+            dropped.append((chunk_start, chunk_end))
+        self._prune_derived_days(family, dropped)
+        return {"dropped": len(dropped), "kept": kept, "unreadable": unreadable}
+
+    def _prune_derived_days(self, family: str,
+                            dropped: list[tuple[dt.date, dt.date]]) -> None:
+        """Forget the per-day derivations of chunks that are gone.
+
+        A dropped chunk leaves perday files and daily_records rows behind, and
+        the reader serves those as "absent" until something rewrites them. Only
+        days no surviving chunk covers are forgotten, so a day that a still
+        present chunk owns keeps its record.
+        """
+        if not dropped:
+            return
+        covered: set[dt.date] = set()
+        for _family, cs_raw, ce_raw, _ts in self.coverage_rows(family):
+            try:
+                chunk_start = dt.date.fromisoformat(cs_raw)
+                chunk_end = dt.date.fromisoformat(ce_raw)
+            except ValueError:
+                continue
+            day = chunk_start
+            while day <= chunk_end:
+                covered.add(day)
+                day += dt.timedelta(days=1)
+        for chunk_start, chunk_end in dropped:
+            day = chunk_start
+            while day <= chunk_end:
+                if day not in covered:
+                    try:
+                        self.perday_path(family, day).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self.delete_daily(family, day)
+                day += dt.timedelta(days=1)
+
     def coverage_row(self, family: str, chunk_start: dt.date, chunk_end: dt.date) -> str | None:
         rows = self._query(
             """
@@ -530,6 +644,12 @@ class Store:
               present = excluded.present, fetched_at = excluded.fetched_at
             """,
             (family, day.isoformat(), 1 if present else 0, fetched_at),
+        )
+
+    def delete_daily(self, family: str, day: dt.date) -> None:
+        self._execute(
+            "DELETE FROM daily_records WHERE family = ? AND date = ?",
+            (family, day.isoformat()),
         )
 
     def daily_fetched_at(self, family: str, day: dt.date) -> str | None:
@@ -588,13 +708,26 @@ class Store:
                          today: dt.date) -> dict[str, Any]:
         rows = self.coverage_rows(family)
         if anchor is None or not rows:
-            return {"chunks": len(rows), "holes": 0,
-                    "range": [rows[0][1], rows[-1][2]] if rows else None}
+            # without an anchor there is no grid to judge against, so no row
+            # can be called coverage
+            return {"chunks": 0, "holes": 0, "off_grid": len(rows),
+                    "range": None}
+        on_grid: list[tuple[str, str]] = []
+        off_grid = 0
+        for _family, cs_raw, ce_raw, _ts in rows:
+            try:
+                if _on_grid(anchor, cap_days, dt.date.fromisoformat(cs_raw),
+                            dt.date.fromisoformat(ce_raw)):
+                    on_grid.append((cs_raw, ce_raw))
+                    continue
+            except ValueError:
+                pass
+            off_grid += 1
         expected = families.canonical_chunks(anchor, cap_days, anchor, today)
-        have = {(r[1], r[2]) for r in rows}
+        have = set(on_grid)
         holes = sum(1 for cs, ce in expected if (cs.isoformat(), ce.isoformat()) not in have)
-        return {"chunks": len(rows), "holes": holes,
-                "range": [rows[0][1], rows[-1][2]]}
+        return {"chunks": len(on_grid), "holes": holes, "off_grid": off_grid,
+                "range": [on_grid[0][0], on_grid[-1][1]] if on_grid else None}
 
     def last_sync_per_family(self) -> dict[str, str]:
         out: dict[str, str] = {}

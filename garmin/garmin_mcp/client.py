@@ -24,6 +24,8 @@ from garmin_personal_api import (
     PersonalApiAuthenticator,
 )
 
+from garmin_mcp import ranges
+
 API_KEY_ENV_VAR = "GARMIN_API_KEY"
 
 # Monkeypatch targets (module-level call sites, per AGENTS.md).
@@ -129,6 +131,29 @@ def download_activity(activity_id: str) -> bytes:
     return api_client().download_activity(activity_id)
 
 
+def _clip_day(day: dt.date) -> dt.date:
+    """A per-day endpoint has nothing for a day that has not happened."""
+    today = dt.datetime.now().astimezone().date()
+    if day > today:
+        raise ValueError(f"day is in the future ({day} > today {today})")
+    return day
+
+
+def _clip_window(start: dt.date, end: dt.date) -> tuple[dt.date, dt.date]:
+    """Never ask the API for days that have not happened.
+
+    Clipping at the client is the one place no caller can bypass: the store's
+    canonical chunks grow forward from the anchor, so the chunk holding today
+    always ends in the future, and an operator can pass a future end_date to a
+    tool. Per-call-site clamps kept missing paths; this one cannot be missed.
+    """
+    today = dt.datetime.now().astimezone().date()
+    window = ranges.fetch_window(start, end, today)
+    if window is None:
+        raise ValueError(f"window starts in the future ({start} > today {today})")
+    return window
+
+
 def fetch_ranged(
     family: str,
     start: dt.date,
@@ -137,6 +162,7 @@ def fetch_ranged(
     chunks: int | None = None,
 ) -> Any:
     """Dispatch one ranged family call to the matching official wrapper."""
+    start, end = _clip_window(start, end)
     c = api_client()
     if family == "stress":
         return c.get_daily_stress(start, end)
@@ -159,6 +185,7 @@ def fetch_ranged(
 
 def fetch_perday(family: str, day: dt.date) -> Any:
     """Dispatch one per-day family call (these endpoints take a single date)."""
+    day = _clip_day(day)
     c = api_client()
     if family == "spo2":
         return c.get_daily_spo2(day)
@@ -209,6 +236,7 @@ def search_activities_page(start: int, limit: int) -> Any:
 
 def fetch_ranged_archive(family: str, start: dt.date, end: dt.date) -> Any:
     """Dispatch one ranged ARCHIVE family call (the 11 families of §2.1)."""
+    start, end = _clip_window(start, end)
     c = api_client()
     wrapper = _ARCHIVE_RANGED_WRAPPERS.get(family)
     if wrapper is not None:
@@ -223,6 +251,7 @@ def fetch_ranged_archive(family: str, start: dt.date, end: dt.date) -> Any:
 
 def fetch_perday_archive(family: str, day: dt.date) -> Any:
     """Dispatch one per-day ARCHIVE family call (the 8 families of §2.1)."""
+    day = _clip_day(day)
     c = api_client()
     wrapper = _ARCHIVE_PERDAY_WRAPPERS.get(family)
     if wrapper is None:

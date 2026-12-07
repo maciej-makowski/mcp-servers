@@ -12,9 +12,13 @@ import datetime as dt
 # Secondhand values from a third-party implementation's README; verify in trial.
 GARMIN_CAP_STEPS_DAYS = 28
 GARMIN_CAP_SLEEP_DAYS = 31
+# Stress MEASURED against the live API 2026-12-06: 28 days answers 200,
+# 29 and 30 answer an empty-body HTTP 400 on purely past windows, so this is
+# a width rejection and not a date problem. The 30 below was the secondhand
+# guess and cost a month of silently rejected chunks.
+GARMIN_CAP_STRESS_DAYS = 28
 # No documented cap for the families below; conservative defaults aligned with
 # the documented 28/31 values. Verify in the phase 6 trial.
-GARMIN_CAP_STRESS_DAYS = 30
 GARMIN_CAP_HYDRATION_DAYS = 30
 GARMIN_CAP_WEIGHT_DAYS = 30
 GARMIN_CAP_BODY_BATTERY_DAYS = 30
@@ -63,3 +67,21 @@ def split_range(
         if chunk_end == end:
             return chunks
         cursor = chunk_end + dt.timedelta(days=1)
+
+
+def fetch_window(
+    chunk_start: dt.date, chunk_end: dt.date, today: dt.date
+) -> tuple[dt.date, dt.date] | None:
+    """Clip a ranged fetch to the days that can exist.
+
+    Canonical chunks grow forward from the anchor, so the chunk holding today
+    always ends in the future. Asking the API for a window that reaches past
+    today is at best redundant and is one more thing a strict endpoint can
+    reject. Returns None when the whole window is still ahead (nothing to
+    fetch, and nothing worth writing).
+    """
+    if chunk_end < chunk_start:
+        raise ValueError("end date is before start date")
+    if chunk_start > today:
+        return None
+    return chunk_start, min(chunk_end, today)

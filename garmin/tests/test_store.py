@@ -89,7 +89,10 @@ def test_coverage_daily_records_and_holes(tmp_path):
     # expected chunks for [anchor, 11-13] with cap 28: one grid chunk; we only
     # stored a row for a different (non-grid) window in this raw test — the
     # grid-based holes math is exercised via write_ranged_chunk below.
-    assert summary["chunks"] == 1
+    # the raw row is not on the canonical grid: it is reported separately
+    # instead of counting as coverage
+    assert summary["chunks"] == 0
+    assert summary["off_grid"] == 1
     store.record_daily("hrv", dt.date(2026, 11, 11), True, utc_now_iso())
     assert store.has_daily_row("hrv", dt.date(2026, 11, 11))
     assert store.daily_fetched_at("hrv", dt.date(2026, 11, 11)) is not None
@@ -185,3 +188,67 @@ def test_counts_and_last_sync(tmp_path):
     store.record_daily("spo2", dt.date(2026, 11, 10), True, now)
     last = store.last_sync_per_family()
     assert last["steps"] == now and last["spo2"] == now
+
+
+def test_drop_offgrid_keeps_a_corrupt_file_and_counts_it(tmp_path):
+    """A file we cannot read is not an empty file: never delete it."""
+    store = make_store(tmp_path)
+    anchor = dt.date(2026, 11, 10)
+    store.set_meta("anchor", anchor.isoformat())
+    off_start, off_end = anchor, anchor + dt.timedelta(days=29)   # old 30-day grid
+    path = store.raw_path("stress", off_start, off_end)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'{"truncated": ')
+    store.record_coverage("stress", off_start, off_end, 13, utc_now_iso())
+    result = store.drop_offgrid_chunks("stress", 28, anchor)
+    assert result == {"dropped": 0, "kept": 0, "unreadable": 1}
+    assert path.exists()
+    assert store.coverage_row("stress", off_start, off_end) is not None
+
+
+def test_drop_offgrid_prunes_only_the_days_no_surviving_chunk_owns(tmp_path):
+    store = make_store(tmp_path)
+    anchor = dt.date(2026, 11, 10)
+    store.set_meta("anchor", anchor.isoformat())
+    on_start = anchor
+    on_end = anchor + dt.timedelta(days=27)                        # canonical 28
+    off_start = anchor + dt.timedelta(days=28)
+    off_end = anchor + dt.timedelta(days=57)
+    store.write_ranged_chunk("stress", on_start, on_end,
+                             [{"calendarDate": on_start.isoformat(), "v": 1}])
+    store.write_ranged_chunk("stress", off_start, off_end, [])
+    # the off-grid chunk derived its own per-day rows before being dropped
+    assert store.daily_fetched_at("stress", off_end) is not None
+    result = store.drop_offgrid_chunks("stress", 28, anchor)
+    assert result["dropped"] == 1
+    # days the surviving on-grid chunk owns keep their derivation
+    assert store.daily_fetched_at("stress", on_start) is not None
+    # days nothing owns are forgotten, file and record both
+    assert store.daily_fetched_at("stress", off_end) is None
+    assert not store.perday_path("stress", off_end).exists()
+
+
+def test_coverage_summary_without_an_anchor_claims_no_coverage(tmp_path):
+    store = make_store(tmp_path)
+    store.record_coverage("steps", dt.date(2026, 11, 10),
+                          dt.date(2026, 12, 9), 10, utc_now_iso())
+    summary = store.coverage_summary("steps", 28, None, dt.date(2026, 12, 10))
+    assert summary["chunks"] == 0
+    assert summary["off_grid"] == 1
+
+
+def test_prune_keeps_days_a_surviving_chunk_covers(tmp_path):
+    """Overlap case: the dropped chunk covers days a surviving chunk owns."""
+    store = make_store(tmp_path)
+    anchor = dt.date(2026, 11, 10)
+    store.set_meta("anchor", anchor.isoformat())
+    off = (anchor, anchor + dt.timedelta(days=29))               # old 30-day grid
+    on = (anchor + dt.timedelta(days=28), anchor + dt.timedelta(days=55))
+    store.write_ranged_chunk("stress", off[0], off[1], [])
+    store.write_ranged_chunk("stress", on[0], on[1],
+                             [{"calendarDate": on[0].isoformat(), "v": 1}])
+    result = store.drop_offgrid_chunks("stress", 28, anchor)
+    assert result["dropped"] == 1
+    assert store.daily_fetched_at("stress", anchor) is None          # nobody owns it
+    assert store.daily_fetched_at("stress", on[0]) is not None       # surviving chunk
+    assert store.daily_fetched_at("stress", on[1]) is not None

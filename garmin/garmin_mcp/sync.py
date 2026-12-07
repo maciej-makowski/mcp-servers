@@ -50,7 +50,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from garmin_mcp import cache, families
+from garmin_mcp import cache, families, ranges
 from garmin_mcp.store import Store, StoreError, has_data, parse_ts, utc_now_iso
 
 log = logging.getLogger("mcp.garmin.sync")
@@ -76,6 +76,7 @@ ABSENT_RECHECK_DAYS = 7
 HEARTBEAT_TICK_MIN_S = 60          # idle heartbeat write throttle (§4.1 liveness)
 HEARTBEAT_STALE_SECONDS = 60 * 60  # a frozen heartbeat past this is unhealthy
 CADENCE_TICK_S = 20                # the loop's timer resolution
+PRE_ERA_PROBE_DAYS = 7             # narrow read that corroborates a 4xx empty marker
 
 ENV_MAX_CALLS = "GARMIN_SYNC_MAX_CALLS"
 ENV_PACING_S = "GARMIN_SYNC_PACING_S"
@@ -140,6 +141,8 @@ class SyncEngine:
             from garmin_mcp import client as client_module  # monkeypatch target
         self.store = store
         self.client = client_module
+        self._failed_chunks: dict[str, set[tuple[dt.date, dt.date]]] = {}
+        self._failed_families: set[str] = set()   # families that failed THIS run
         self.max_calls = max_calls if max_calls is not None else int(
             os.environ.get(ENV_MAX_CALLS, "1500") or 1500)
         self.pacing_s = pacing_s if pacing_s is not None else float(
@@ -180,6 +183,7 @@ class SyncEngine:
             "watermarks": {},
             "absent_families": {},
             "circuits": {},
+            "ranged_grid": {},
             "runs": {"last_nightly": None, "last_run": None,
                      "started_at": None, "last_unit_at": None},
             "weekly_verify_last": None,
@@ -365,19 +369,33 @@ class SyncEngine:
                            chunk_end: dt.date, *, overwrite: bool = False) -> None:
         """Fetch + store one canonical chunk (the ONLY ranged write shape, §3.2).
 
+        The upstream call is clipped to today (a canonical chunk can end in
+        the future) but the chunk is still stored under its canonical
+        boundaries, so every ranged write stays on the grid.
+
         An unclassified 4xx (400/404) on a historical chunk is recorded as the
         family's empty-chunk marker (empty array + coverage), not a family
-        error — the pre-era semantics of §3.2. On the trailing chunk (end >=
+        error — the pre-era semantics of §3.2 — but only after a narrow probe
+        confirms the window really is empty. On the trailing chunk (end >=
         today) a 400/404 cannot be pre-era and keeps the normal error path.
         """
         today = local_today()
+        window = ranges.fetch_window(chunk_start, chunk_end, today)
+        if window is None:
+            log.debug("%s %s..%s is wholly in the future; nothing to fetch",
+                      family, chunk_start, chunk_end)
+            return
+        fetch_start, fetch_end = window
         try:
             data = self._upstream(family, lambda: self.client.fetch_ranged_archive(
-                family, chunk_start, chunk_end), record=False)
+                family, fetch_start, fetch_end), record=False)
+        except (CircuitOpen, BudgetExhausted, StopRequested):
+            raise
         except Exception as exc:  # noqa: BLE001 — pre-era marker check below
             status = getattr(exc, "status_code", None)
             if (isinstance(status, int) and status in (400, 404)
-                    and chunk_end < today and not isinstance(exc, CircuitOpen)):
+                    and chunk_end < today
+                    and self._window_is_empty(family, chunk_start, chunk_end)):
                 self.client.record_family_ok(family)  # pre-era: not a family error
                 self.store.write_ranged_chunk(family, chunk_start, chunk_end, [])
                 self._sync_state_note(
@@ -386,23 +404,69 @@ class SyncEngine:
                 self._after_unit(family, chunk_start, chunk_end)
                 return
             self.client.record_family_error(family, exc)  # real failure: record it
-            raise
+            # UpstreamFailure, not the raw error: the stage and sweep loops
+            # isolate a family with `except UpstreamFailure` (mark absent, keep
+            # the rest of the run), and a raw 4xx would abort the whole fire.
+            raise UpstreamFailure(family, exc) from exc
         self.store.write_ranged_chunk(family, chunk_start, chunk_end, data)
         self._after_unit(family, chunk_start, chunk_end)
+
+    def _window_is_empty(self, family: str, chunk_start: dt.date,
+                         chunk_end: dt.date) -> bool:
+        """Does a 4xx on this window prove the window has no data?
+
+        A 400 is ALSO what an over-wide or mis-shaped range produces, and the
+        empty-chunk marker writes a coverage row that claims evidence of
+        emptiness for ever - the stress family carried 133 such rows while the
+        real cause was a 30-day cap that the API rejects at 29. So corroborate
+        with narrow reads of the SAME window: only probes that all succeed and
+        carry no records make the rejection look like an empty era.
+
+        Every slice of the window is probed, not just the head: data starts
+        mid-chunk at the era boundary, and the head of a chunk is the emptiest
+        part of it, so a head-only probe is biased towards the false positive
+        it exists to prevent. A probe that fails the same way means the
+        parameters were refused, and the caller must treat the chunk as a real
+        family error.
+        """
+        for probe_start, probe_end in _probe_slices(chunk_start, chunk_end):
+            try:
+                probe = self._upstream(
+                    family,
+                    lambda: self.client.fetch_ranged_archive(family, probe_start,
+                                                             probe_end))
+            except (CircuitOpen, BudgetExhausted, StopRequested):
+                raise
+            except Exception:  # noqa: BLE001 — a failed probe disproves emptiness
+                return False
+            if has_data(probe):
+                return False
+        return True
 
     def _fetch_perday_unit(self, family: str, day: dt.date, *, advance_cursor: bool) -> None:
         """Fetch + atomically replace one per-day file (§3.5)."""
         try:
             data = self._upstream(family, lambda: self.client.fetch_perday_archive(family, day))
+        except (CircuitOpen, BudgetExhausted, StopRequested):
+            raise
         except Exception as exc:  # noqa: BLE001 — re-record (error map), then raise
             self.client.record_family_error(family, exc)
-            raise
+            # UpstreamFailure, not the raw error: one refused day must not
+            # abort the whole fire (same reason as the ranged path).
+            raise UpstreamFailure(family, exc) from exc
         self.store.write_perday(family, day, data)
         if advance_cursor:
             self._advance_perday_cursor(family, day)
 
     def _fetch_point_unit(self, name: str) -> None:
-        data = self._upstream(f"point:{name}", lambda: self.client.fetch_point(name))
+        family = f"point:{name}"
+        try:
+            data = self._upstream(family, lambda: self.client.fetch_point(name))
+        except (CircuitOpen, BudgetExhausted, StopRequested):
+            raise
+        except Exception as exc:  # noqa: BLE001 — re-record, then isolate
+            self.client.record_family_error(family, exc)
+            raise UpstreamFailure(family, exc) from exc
         self.store.write_json_atomic(self.store.point_path(name), data)
 
     def _fetch_activity_payloads(self, activity_id: int, *, zip_gate: bool) -> None:
@@ -495,6 +559,26 @@ class SyncEngine:
         }
         self.save_state()
 
+    def _chunk_failure(self, family: str, exc: BaseException,
+                       chunk_start: dt.date | None = None,
+                       chunk_end: dt.date | None = None) -> None:
+        """Record one refused unit. One unit, not the family and not the run.
+
+        Absent-marking a family silences every other window of it for a week,
+        and one refused window is no evidence that the family is gone, so the
+        failure is recorded and the caller carries on: the stage completes with
+        that unit recorded as settled for this pass, and the gap pass retries
+        it on the next run. The sync_log line is written once per family per
+        run, because the same chunk is attempted by the stage, the sweep and
+        the gap pass.
+        """
+        if chunk_start is not None and chunk_end is not None:
+            self._failed_chunks.setdefault(family, set()).add((chunk_start, chunk_end))
+        self._note_error(f"{family} unit failed: {exc}")
+        if family not in self._failed_families:
+            self._failed_families.add(family)
+            self._sync_state_note("unit-failed", f"{family}: {exc}")
+
     def _maybe_absent(self, family: str, exc: BaseException) -> None:
         """Repeated non-retryable failures mark a family absent (§4.5)."""
         status = getattr(exc, "status_code", None)
@@ -553,6 +637,7 @@ class SyncEngine:
 
     def _backfill_body(self) -> None:
         try:
+            self._drop_offgrid_chunks()
             self._stage_probe()
             self._stage_activities()
             self._stage_activity_payloads()
@@ -668,33 +753,38 @@ class SyncEngine:
         if anchor is None:
             return  # the probe must settle first; next fire re-enters here
         today = local_today()
+        self._failed_chunks = {}
         all_done = True
         for family_spec in families.RANGED_FAMILIES:
             family = family_spec.name
             self._check_stop()
             if self._absent_skip(family):
                 continue  # absent families recheck on their own schedule
-            try:
-                for chunk_start, chunk_end in families.canonical_chunks(
-                        anchor, family_spec.cap_days, anchor, today):
-                    self._check_stop()
-                    if self.store.coverage_row(family, chunk_start, chunk_end):
-                        continue
-                    self._fetch_ranged_unit(family, chunk_start, chunk_end)
-            except CircuitOpen:
-                all_done = False
-                continue
-            except UpstreamFailure as exc:
-                self._maybe_absent(family, exc)
-                all_done = False
-                continue
-            # the family is done when its whole grid is covered (this pass or
-            # an earlier one) — not merely "nothing was fetched"
             for chunk_start, chunk_end in families.canonical_chunks(
                     anchor, family_spec.cap_days, anchor, today):
-                if not self.store.coverage_row(family, chunk_start, chunk_end):
+                self._check_stop()
+                if self.store.coverage_row(family, chunk_start, chunk_end):
+                    continue
+                try:
+                    self._fetch_ranged_unit(family, chunk_start, chunk_end)
+                except CircuitOpen:
                     all_done = False
                     break
+                except UpstreamFailure as exc:
+                    # one refused chunk costs one chunk, never the family
+                    self._chunk_failure(family, exc, chunk_start, chunk_end)
+            # the family is done when its whole grid is covered (this pass or
+            # an earlier one) — not merely "nothing was fetched". A chunk the
+            # API refused on THIS pass is recorded and retried by the gap
+            # pass; it must not stall the stage for ever.
+            for chunk_start, chunk_end in families.canonical_chunks(
+                    anchor, family_spec.cap_days, anchor, today):
+                if self.store.coverage_row(family, chunk_start, chunk_end):
+                    continue
+                if (chunk_start, chunk_end) in self._failed_chunks.get(family, ()):
+                    continue
+                all_done = False
+                break
         if all_done:
             self._complete_stage(3)
 
@@ -724,9 +814,10 @@ class SyncEngine:
                     all_done = False
                     break
                 except UpstreamFailure as exc:
-                    self._maybe_absent(family, exc)
-                    all_done = False
-                    break
+                    # one refused day costs a day: the cursor does not advance
+                    # past it, so the next fire retries it, and the stage can
+                    # still complete for everything else
+                    self._chunk_failure(family, exc)
                 day += dt.timedelta(days=1)
             if day <= today:
                 all_done = False
@@ -747,12 +838,70 @@ class SyncEngine:
             except CircuitOpen:
                 continue
             except UpstreamFailure as exc:
-                self._maybe_absent(f"point:{name}", exc)
+                self._chunk_failure(f"point:{name}", exc)
                 continue
         self._state["backfill"]["point_done"] = True
         self._complete_stage(5)
 
     # ---------------------------------------------------------- nightly fire
+
+    def _drop_offgrid_chunks(self) -> None:
+        """Drop chunk rows that belong to a superseded canonical grid (§3.2).
+
+        A family's cap re-partitions the grid, so rows written under the old
+        cap are unreadable for ever while still counting towards coverage -
+        and the empty-array rows a parameter bug leaves behind are worse than
+        useless, because they claim evidence of emptiness. Drop the off-grid
+        rows once per cap per family, and never a chunk that carries data.
+
+        Runs before the backfill so stage 3 refills the new grid in the same
+        fire; dropping anything also puts stage 3 back on the queue, because a
+        family whose backfill had already finished would otherwise never be
+        refetched.
+        """
+        anchor = self.anchor()
+        if anchor is None:
+            return
+        seen = self._state.get("ranged_grid")
+        if not isinstance(seen, dict):        # corrupt state must not wedge the run
+            seen = self._state["ranged_grid"] = {}
+        changed = False
+        for family_spec in families.RANGED_FAMILIES:
+            family = family_spec.name
+            cap = family_spec.cap_days
+            # the marker carries the anchor too: a re-probed anchor re-partitions
+            # the grid without touching the cap
+            marker = {"cap": cap, "anchor": anchor.isoformat()}
+            if seen.get(family) == marker:
+                continue
+            if self._absent_skip(family):
+                continue          # rows of an absent family are rebuilt on recheck
+            try:
+                result = self.store.drop_offgrid_chunks(family, cap, anchor)
+            except (StoreError, ValueError) as exc:
+                log.warning("grid check failed for %s: %s", family, exc)
+                continue
+            seen[family] = marker
+            changed = True
+            if not (result["dropped"] or result["kept"] or result["unreadable"]):
+                continue
+            note = (f"{family} cap {cap}d: dropped {result['dropped']} off-grid "
+                    f"chunks, kept {result['kept']} with data, "
+                    f"{result['unreadable']} unreadable")
+            self._sync_state_note("grid-repartition", note)
+            log.info("%s", note)
+            if result["dropped"]:
+                self._requeue_ranged_stage()
+        if changed:
+            self.save_state()
+
+    def _requeue_ranged_stage(self) -> None:
+        """Stage 3 must run again after its grid lost chunks (§4.2)."""
+        stages = self._state["backfill"].setdefault("stages_complete", [])
+        if 3 in stages:
+            stages.remove(3)
+            self._state["backfill"]["state"] = "running"
+            self._sync_state_note("backfill", "stage 3 requeued (grid re-partition)")
 
     def run_nightly(self) -> None:
         """The 04:17 fire (§4.2 runner composition): on backfill nights the
@@ -765,6 +914,7 @@ class SyncEngine:
             }
             self.save_state()
             try:
+                self._drop_offgrid_chunks()
                 if self.backfill_incomplete():
                     self._backfill_body()
                 if self._budget_left():
@@ -834,8 +984,7 @@ class SyncEngine:
                 except CircuitOpen:
                     break
                 except UpstreamFailure as exc:
-                    self._maybe_absent(family, exc)
-                    break
+                    self._chunk_failure(family, exc, chunk_start, chunk_end)
 
     def _sweep_perday(self) -> None:
         today = local_today()
@@ -852,8 +1001,7 @@ class SyncEngine:
                 except CircuitOpen:
                     break
                 except UpstreamFailure as exc:
-                    self._maybe_absent(family, exc)
-                    break
+                    self._chunk_failure(family, exc)
                 day += dt.timedelta(days=1)
 
     def _sweep_points(self) -> None:
@@ -864,7 +1012,7 @@ class SyncEngine:
             except CircuitOpen:
                 continue
             except UpstreamFailure as exc:
-                self._maybe_absent(f"point:{name}", exc)
+                self._chunk_failure(f"point:{name}", exc)
                 continue
 
     def _arrival_safe_paging(self, *, page_cap: int) -> list[int]:
@@ -978,18 +1126,17 @@ class SyncEngine:
                 self._check_stop()
                 if self._absent_skip(family):
                     continue
-                try:
-                    for chunk_start, chunk_end in families.canonical_chunks(
-                            anchor, family_spec.cap_days, anchor, today):
-                        self._check_stop()
-                        if self.store.coverage_row(family, chunk_start, chunk_end):
-                            continue
+                for chunk_start, chunk_end in families.canonical_chunks(
+                        anchor, family_spec.cap_days, anchor, today):
+                    self._check_stop()
+                    if self.store.coverage_row(family, chunk_start, chunk_end):
+                        continue
+                    try:
                         self._fetch_ranged_unit(family, chunk_start, chunk_end)
-                except CircuitOpen:
-                    continue
-                except UpstreamFailure as exc:
-                    self._maybe_absent(family, exc)
-                    continue
+                    except CircuitOpen:
+                        break
+                    except UpstreamFailure as exc:
+                        self._chunk_failure(family, exc, chunk_start, chunk_end)
             for family in families.PERDAY_FAMILIES_ARCHIVE:
                 self._check_stop()
                 if self._absent_skip(family):
@@ -1005,8 +1152,7 @@ class SyncEngine:
                     except CircuitOpen:
                         break
                     except UpstreamFailure as exc:
-                        self._maybe_absent(family, exc)
-                        break
+                        self._chunk_failure(family, exc)
                     day += dt.timedelta(days=1)
         try:
             new_ids = self._arrival_safe_paging(page_cap=GAP_PAGE_CAP)
@@ -1053,7 +1199,7 @@ class SyncEngine:
                     except CircuitOpen:
                         break
                     except UpstreamFailure as exc:
-                        self._maybe_absent(family, exc)
+                        self._chunk_failure(family, exc)
                         break
             for family in families.PERDAY_FAMILIES_ARCHIVE:
                 self._check_stop()
@@ -1066,8 +1212,7 @@ class SyncEngine:
                     except CircuitOpen:
                         break
                     except UpstreamFailure as exc:
-                        self._maybe_absent(family, exc)
-                        break
+                        self._chunk_failure(family, exc)
         try:
             new_ids = self._arrival_safe_paging(page_cap=1)
         except StopRequested:
@@ -1169,7 +1314,9 @@ class SyncEngine:
         belongs to the following year.
         """
         jan1 = dt.date(year, 1, 1)
-        dec31 = dt.date(year, 12, 31)
+        # never tile past today: a window that starts in the future is not a
+        # pre-era probe, it is a question with no answer
+        dec31 = min(dt.date(year, 12, 31), local_today())
         span = dt.timedelta(days=families.PROBE_WINDOW_DAYS)
         start = jan1
         while start <= dec31:
@@ -1197,10 +1344,22 @@ class SyncEngine:
         try:
             data = self._upstream(family, lambda: self.client.fetch_ranged_archive(
                 family, start, end), record=False)
+        except ValueError:
+            # the window itself is invalid locally (e.g. it starts after
+            # today); that says nothing about the family
+            return False
         except Exception as exc:  # noqa: BLE001
             status = getattr(exc, "status_code", None)
             if isinstance(status, int) and status in (400, 404):
-                self.client.record_family_ok(family)  # expected pre-era semantics
+                # Measured 2026-12-06: a pre-era window answers 200 with an
+                # empty payload for every family, so this branch should never
+                # fire. If it does, say so - silently reading a rejection as
+                # "no data" is how a wrong cap mis-anchored the era probe.
+                self.client.record_family_ok(family)
+                note = (f"{family} probe {start}..{end}: {status} read as an "
+                        f"empty era")
+                self._sync_state_note("probe-4xx", note)
+                log.warning("%s", note)
                 return False
             if isinstance(exc, (CircuitOpen, BudgetExhausted, StopRequested)):
                 raise
@@ -1243,6 +1402,7 @@ class SyncEngine:
                 raise SkippedRun(f"another engine run is active; {self.kind} skipped")
             self.engine._calls_used = 0
             self.engine._last_call_start = 0.0
+            self.engine._failed_families = set()
             self.engine._current_run = self.kind
             self.engine._state["runs"]["started_at"] = utc_now_iso()
             self.engine.touch_heartbeat("running", self.kind, force=True)
@@ -1281,6 +1441,24 @@ class SyncEngine:
                 "circuits": self.open_circuits(),
                 "absent_families": dict(self._state.get("absent_families", {})),
                 "last_error": self._state.get("last_error")}
+
+
+def _probe_slices(chunk_start: dt.date,
+                  chunk_end: dt.date) -> list[tuple[dt.date, dt.date]]:
+    """Every PRE_ERA_PROBE_DAYS-long slice of a window, tail included.
+
+    Corroborating a 4xx before it is written as an empty chunk: the marker has
+    to be earned by the whole window, not by its emptiest head.
+    """
+    out: list[tuple[dt.date, dt.date]] = []
+    day = chunk_start
+    while day <= chunk_end:
+        slice_end = min(day + dt.timedelta(days=PRE_ERA_PROBE_DAYS - 1), chunk_end)
+        out.append((day, slice_end))
+        if slice_end >= chunk_end:
+            break
+        day = slice_end + dt.timedelta(days=1)
+    return out
 
 
 def _parse_date_only(value: str) -> dt.datetime | None:
