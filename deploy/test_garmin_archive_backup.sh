@@ -78,6 +78,17 @@ if action == "list":
                       "raw": None, "error": None}))
     raise SystemExit(0)
 
+if action == "trash":
+    recorded = os.environ.get("FAKE_TRASH_FILE", "")
+    if recorded:
+        with open(recorded, "w") as handle:
+            json.dump(arguments, handle)
+    print(json.dumps({"success": True, "exit_code": 0,
+                      "data": {"action": "trashed", "count": 1},
+                      "raw": None, "error": None,
+                      "applied": True, "dry_run": False}))
+    raise SystemExit(0)
+
 if action == "upload":
     # Count upload calls only: the prune's listing goes through the same stub.
     attempt = 1
@@ -160,12 +171,14 @@ done
 # The production script stages root-owned 0644; keep that, it is the containment
 # gate the proton container reads. Nothing else in the script needs root.
 
-run_backup() {  # run_backup <FAKE_MODE>
+run_backup() {  # run_backup <FAKE_MODE> [listing-item JSON]
   local mode="$1"
   : >"$WORK/pipeline.log"
-  rm -f "$WORK/count" "$WORK/listing-item.json"
+  rm -f "$WORK/count" "$WORK/listing-item.json" "$WORK/trash.json"
+  if [ "$#" -gt 1 ]; then printf '%s\n' "$2" >"$WORK/listing-item.json"; fi
   PATH="$WORK/bin:$PATH" FAKE_MODE="$mode" FAKE_COUNTER="$WORK/count" \
     FAKE_ITEM_FILE="$WORK/listing-item.json" \
+    FAKE_TRASH_FILE="$WORK/trash.json" \
     GARMIN_UPLOAD_RETRY_SLEEP=0 bash "$BACKUP" >/dev/null 2>&1
   RC=$?
 }
@@ -237,6 +250,21 @@ assert_log "*Draft revision already exists*" "the raw conflict is logged"
 assert_log "*draft revision is stuck on the target*" "the operator note is logged"
 assert_log_lacks "UPLOADED" "no sentinel on a draft conflict"
 if [ "$(cat "$WORK/count")" = 3 ]; then ok "no third upload attempt"; else no "no third upload attempt (count $(cat "$WORK/count"))"; fi
+
+# 7. the prune passes full Drive paths, not link_ids, to proton trash
+run_backup ok '{"name":"garmin-archive-2000-01-01.age","link_id":"old-link-id"}'
+assert_rc 0 "backup with an old stamp exits 0"
+if python3 - "$WORK/trash.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1]) as handle:
+    request = json.load(handle)
+expected = "/garmin-backups/garmin-archive-2000-01-01.age"
+assert request["action"] == "trash", request
+assert request["params"]["refs"] == [expected], request
+assert request["confirm"] is True, request
+PY
+then ok "prune passes the full Drive path to trash"; else no "prune passes the full Drive path to trash"; fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

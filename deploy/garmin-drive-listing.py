@@ -20,8 +20,9 @@ Modes:
       items.
 
   prune-refs <json-file> [--keep-days N]
-      Prints a JSON array of link_ids for stamps older than the retention
-      window (default 14 days, minimum 1).
+      Prints a JSON array of full Drive paths for stamps older than the
+      retention window (default 14 days, minimum 1). Proton trash resolves
+      paths, not link_ids.
 
   check <json-file>
       Prints nothing and exits 0 when the envelope reports a successful
@@ -193,8 +194,8 @@ def prune_refs(payload, keep_days=KEEP_DAYS_DEFAULT):
         name, day = _stamp(item)
         if not day:
             continue
-        if day < cutoff and item.get("link_id"):
-            refs.append(item["link_id"])
+        if day < cutoff:
+            refs.append("/garmin-backups/" + name)
     return refs
 
 
