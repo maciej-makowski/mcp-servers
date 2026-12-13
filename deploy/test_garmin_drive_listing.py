@@ -214,7 +214,8 @@ class PruneTests(unittest.TestCase):
             {"name": "notes.txt", "link_id": "other"}]}}
         proc, _ = run("prune-refs", payload)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout), ["old"])
+        self.assertEqual(json.loads(proc.stdout),
+                         ["/garmin-backups/garmin-archive-2000-01-01.age"])
 
     def test_malformed_stamp_names_never_pruned(self):
         payload = {"data": {"items": [
@@ -224,7 +225,16 @@ class PruneTests(unittest.TestCase):
             {"name": "garmin-archive-2000-01-01.age", "link_id": "real"}]}}
         proc, _ = run("prune-refs", payload)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout), ["real"])
+        self.assertEqual(json.loads(proc.stdout),
+                         ["/garmin-backups/garmin-archive-2000-01-01.age"])
+
+    def test_link_id_is_not_needed_for_a_drive_path(self):
+        payload = {"data": {"items": [
+            {"name": "garmin-archive-2000-01-01.age"}]}}
+        proc, _ = run("prune-refs", payload)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout),
+                         ["/garmin-backups/garmin-archive-2000-01-01.age"])
 
     def test_keep_days_override(self):
         payload = {"data": {"items": [
