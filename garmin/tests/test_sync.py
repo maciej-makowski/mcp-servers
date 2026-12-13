@@ -312,7 +312,12 @@ def test_preera_404_recorded_as_empty_marker(tmp_path, clean_state):
         eng._fetch_ranged_unit("hrv", trailing_start, today)
 
 
-def test_sweep_overwrites_trailing_chunks_and_records_watermark(tmp_path, clean_state):
+def test_sweep_overwrites_trailing_chunks_and_records_watermark(
+        tmp_path, clean_state, monkeypatch):
+    # Pin the sweep to one trailing steps chunk. As the real calendar moves
+    # past the next chunk boundary, a second fetch consumes the one-item fake
+    # script and overwrites the target chunk with the default empty response.
+    monkeypatch.setattr(sync, "local_today", lambda: dt.date(2026, 12, 6))
     fake = FakeClient()
     clock = FakeClock()
     store = make_store(tmp_path, anchor=DAY)

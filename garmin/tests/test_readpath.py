@@ -452,6 +452,9 @@ def test_api_status_store_block(tmp_path, clean_tools, fake, monkeypatch):
     piece = payload["families"]["steps"]["chunks"][0]
     seed_ranged_chunk(store, "steps", STEP_START, STEP_END, piece["data"])
     readpath.reset_for_tests(store, "read_through")
+    # One missing canonical chunk follows the seeded range on this date.
+    # Without a fixed clock, every later chunk boundary adds another hole.
+    monkeypatch.setattr(readpath, "_today", lambda: dt.date(2026, 12, 6))
     monkeypatch.setenv("GARMIN_API_KEY", "test-key")
     status = tools.api_status()
     assert status["mode"] == "store-read-through-v2"
