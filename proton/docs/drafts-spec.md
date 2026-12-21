@@ -19,8 +19,8 @@ after the standing confirm gate.
 |---|---|---|
 | `drafts_list` | `mail drafts list [--sort time\|size] [--desc] [--limit N] [--page N]` | no |
 | `drafts_get` | `mail messages get -- REF` | no |
-| `drafts_create` | `mail drafts create --to TO --subject SUBJECT --body -` | no |
-| `reply_draft` | `mail messages reply --draft --body - [--everyone] -- REF` | no |
+| `drafts_create` | `mail drafts create --to TO... [--cc CC...] [--bcc BCC...] --subject SUBJECT --body -` | no |
+| `reply_draft` | `mail messages reply --draft --body - [--to TO...] [--cc CC...] [--bcc BCC...] [--everyone] -- REF` | no |
 | `drafts_send` | `mail drafts send -- REF` | yes |
 
 Rules the table follows: flags come first, then `--`, then positionals (the
@@ -348,8 +348,8 @@ The spool fixture repoints the gate root at a tmp dir, so no test touches
 | 12 | `test_drafts_send_gated_flow` | confirm=false produces the preview envelope with `--dry-run` in the prepended region and `data.ids` present; confirm=true runs without `--dry-run`; the dry-run argv check refuses a dropped flag |
 | 13 | `test_drafts_send_argv` | exact `mail drafts send -- <id>` |
 | 14 | `test_drafts_send_forbidden_flags_sweep` | no argv carries `--send-at`, `--expires`, `--eo-password-file`, or `--eo-password-hint` |
-| 15 | `test_reply_draft_forbidden_flags_sweep` | no argv carries `--to`, `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO flag; `--draft` always present |
-| 16 | `test_drafts_create_forbidden_flags_sweep` | no argv carries `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, or `--request-receipt` |
+| 15 | `test_reply_draft_forbidden_flags_sweep` | for calls supplying no recipients: no argv carries `--to`, `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO flag; `--draft` always present |
+| 16 | `test_drafts_create_forbidden_flags_sweep` | for calls supplying no recipients: no argv carries `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, or `--request-receipt` |
 | 17 | `test_ungated_drafts_never_dry_run_sweep` | no argv for the four ungated actions carries `--dry-run` in any case |
 | 18 | `test_drafts_envelope_passthrough` | the runner's `data` reaches the envelope unchanged for create, reply, send, list, and get |
 | 19 | `test_drafts_list_validation` | a non-integer `limit` or `page`, a boolean `limit` or `page`, a non-boolean `desc`, and a `sort` outside {time, size} each refuse; no junk path emits argv; valid shapes pass |

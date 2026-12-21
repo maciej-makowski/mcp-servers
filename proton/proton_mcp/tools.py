@@ -371,13 +371,13 @@ def _recipient_list_error(action: str, key: str, value) -> tuple[list[str] | Non
     """Validate and normalise one recipient parameter to a list of strings.
 
     A bare string is one recipient (for `to` only; `cc` and `bcc` are arrays);
-    an array is the list. Every entry must be
-    a non-empty string (an empty entry parses to no recipient in the CLI and
-    would silently clear a list). Non-string, non-list values are refused,
-    never coerced.
+    an array is the list. Every entry must be a non-empty string with visible
+    characters (an empty or whitespace-only entry parses to no recipient in the
+    CLI, which trims entries, and would silently clear a list). Non-string,
+    non-list values are refused, never coerced.
     """
     if key == "to" and isinstance(value, str):
-        if not value:
+        if not value.strip():
             return None, f"{action}: '{key}' must be a non-empty recipient address"
         return [value], None
     if not isinstance(value, list):
@@ -387,7 +387,7 @@ def _recipient_list_error(action: str, key: str, value) -> tuple[list[str] | Non
         return None, (
             f"{action}: '{key}' must be {expected}, got {type(value).__name__}"
         )
-    bad = [v for v in value if not isinstance(v, str) or not v]
+    bad = [v for v in value if not isinstance(v, str) or not v.strip()]
     if bad:
         return None, (
             f"{action}: every '{key}' entry must be a non-empty string, got: "

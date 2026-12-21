@@ -1831,10 +1831,18 @@ def test_recipients_parity_argv(rec):
         "mail", "drafts", "create", "--to", "a@x.z", "--subject", "Hi", "--body", "-",
     ]
 
-    # reply_draft: array to replaces the derived To; cc is emitted as a flag
-    # beside it (the CLI appends it to the derived Cc, never replacing the
-    # derived list), bcc likewise, and all flags stay before the `--` ref
-    # separator.
+    # reply_draft: a bare string to is one recipient; an array replaces the
+    # derived To; cc is emitted as a flag beside it (the CLI appends it to the
+    # derived Cc, never replacing the derived list), bcc likewise, and all
+    # flags stay before the `--` ref separator.
+    rec["proc"] = proc_json(_saved_payload())
+    tools.MAIL_TOOL.dispatch(
+        "reply_draft", {"id": "m9", "body": "t", "to": "a@x.z"}
+    )
+    assert tail_without_globals(rec["argv"]) == [
+        "mail", "messages", "reply", "--draft", "--body", "-",
+        "--to", "a@x.z", "--", "m9",
+    ]
     rec["proc"] = proc_json(_saved_payload())
     tools.MAIL_TOOL.dispatch(
         "reply_draft",
@@ -1882,6 +1890,8 @@ def test_recipients_validation(rec):
         {"to": 5},
         {"to": True},
         {"to": ["a@x.z", ""]},
+        {"to": [" "]},
+        {"to": "   ", "subject": "Hi", "body": "b"},
         {"cc": ["a@x.z", 5]},
         {"bcc": "b@x.z"},
         {"to": "", "subject": "Hi", "body": "b"},
@@ -1915,6 +1925,22 @@ def test_recipients_validation(rec):
         assert r["success"] is False and r["validation"] is True, action
         assert "at least one recipient" in r["error"], (action, r["error"])
         assert rec["argv"] == [], action
+
+    # The combined cap is inclusive: exactly 100 entries across to/cc/bcc
+    # is accepted and reaches argv (101 refuses in bad_params above).
+    rec["proc"] = proc_json(_created_payload())
+    rec["argv"] = []
+    r = tools.MAIL_TOOL.dispatch(
+        "drafts_create",
+        {
+            "to": [f"u{i}@x.z" for i in range(60)],
+            "cc": [f"c{i}@x.z" for i in range(40)],
+            "subject": "Hi",
+            "body": "b",
+        },
+    )
+    assert r["success"] is True, r
+    assert rec["argv"].count("--to") == 60 and rec["argv"].count("--cc") == 40
 
     # reply_draft derives its own recipients, so none is fine.
     rec["proc"] = proc_json(_saved_payload())
@@ -2122,10 +2148,11 @@ def test_drafts_send_forbidden_flags_sweep(rec):
 
 
 def test_reply_draft_forbidden_flags_sweep(rec, spool):
-    """Test 15: no reply_draft argv carries the flags a reply does not wire, any
-    delivery or EO flag, or --no-quote (D7); --draft always present, before
-    the `--`. ``--html`` and ``--html=false`` are the body-format pair and
-    none of these cases asks for a format."""
+    """Test 15: for calls that supply no recipients, no reply_draft argv carries
+    --to, --cc or --bcc, any other flag a reply does not wire, any delivery or
+    EO flag, or --no-quote (D7); --draft always present, before the `--`.
+    ``--html`` and ``--html=false`` are the body-format pair and none of these
+    cases asks for a format."""
     rec["proc"] = proc_json(_saved_payload())
     forbidden = [
         "--to", "--cc", "--bcc", "--attach", "--attach-inline", "--html",
@@ -2153,9 +2180,10 @@ def test_reply_draft_forbidden_flags_sweep(rec, spool):
 
 
 def test_drafts_create_forbidden_flags_sweep(rec, spool):
-    """Test 16: no drafts_create argv carries --cc, --bcc, --attach,
-    --attach-inline, --eml, --from, --no-signature or --request-receipt (D7),
-    and none of these cases asks for a format, so --html must be absent too."""
+    """Test 16: for calls that supply no recipients, no drafts_create argv
+    carries --cc or --bcc, and none carries --attach, --attach-inline, --eml,
+    --from, --no-signature or --request-receipt (D7); none of these cases asks
+    for a format, so --html must be absent too."""
     rec["proc"] = proc_json(_created_payload())
     forbidden = [
         "--cc", "--bcc", "--attach", "--attach-inline", "--html", "--eml",
