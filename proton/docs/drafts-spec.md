@@ -40,10 +40,11 @@ Plus the changes that make the workflow correct end to end:
   and the six new params from the tool layer's tables (§8).
 - `proton/README.md`: the action-table row and one workflow paragraph (§8).
 
-Registered tool count stays 4; the four ungated actions live in the read
-class (they mutate only the Drafts folder, which is reversible and never
-delivered, exactly the class the download precedent covers), and every real
-delivery still passes the confirm gate.
+Registered tool count stays 4; the five ungated drafts actions live in the
+read class (create/list/get/reply mutate only the Drafts folder and are
+reversible; `drafts_update` rewrites the stored body in place, accepted under
+D1's ungated trade-off), and every real delivery still passes the confirm
+gate.
 
 ## 2. CLI contract (pinned: proton-cli v5.1.0, the deployed binary)
 
