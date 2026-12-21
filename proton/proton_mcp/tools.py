@@ -1306,7 +1306,7 @@ class MailTool(_BaseTool):
             paths, err = _attach_paths(action, params)
             if err:
                 return self._validation_error(err)
-            timeout = 300 if paths else None  # an empty list is a plain send
+            timeout = 300 if paths else None  # an empty list adds no attachments
             args = ["mail", "messages", "send"]
             args += _recipient_flags(lists)
             args += ["--subject", str(subject), "--body", "-"]

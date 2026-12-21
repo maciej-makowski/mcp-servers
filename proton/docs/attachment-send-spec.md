@@ -97,8 +97,8 @@ Validation chain (D8, in order; each step a structured validation error,
 `exit_code: null`; the CLI never runs):
 
 1. **Shape:** `attach` is a list, every item a non-empty string. The check
-   keys on the key's presence: an absent key or an explicit empty list is a
-   plain send; a present non-list value refuses.
+   keys on the key's presence: an absent key or an explicit empty list adds
+   no attachments; a present non-list value refuses.
 2. **Containment:** each path resolves; resolution itself failing (NUL bytes
    and other invalid encodings) refuses with an invalid-path wording; a
    resolved path outside `ATTACH_SPOOL_ROOT` is refused. A symlink inside the
