@@ -42,7 +42,8 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "tool": tools.MAIL_TOOL,
         "description": (
             "Proton Mail via proton-cli: reads status/list/search/get, "
-            "gated send/move/label/unlabel/mark/trash (bulk-capable via filter). "
+            "gated send/move/label/unlabel/mark/trash/drafts_delete "
+            "(bulk-capable via filter). "
             "Folder and label management: read mailboxes_list, gated "
             "mailbox_create/mailbox_update/mailbox_delete/mailbox_reorder "
             "(kind= folder|label; references resolve by id or name before the "
@@ -53,13 +54,17 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "Attachment list/download reads for single messages and whole "
             "threads: downloads land in the spool receive dir by default and "
             "are chmod 644 for agent read-back. "
-            "send, drafts_create and reply_draft accept an optional `attach` "
-            "list of spool send-dir paths (staged 0644), total attachment "
-            "bytes capped at 200 MiB, paths outside /srv/mcp_files/send "
-            "refused. "
+            "send, drafts_create, reply_draft and drafts_update accept an "
+            "optional `attach` list of spool send-dir paths (staged 0644), "
+            "total attachment bytes capped at 200 MiB, paths outside "
+            "/srv/mcp_files/send refused. "
             "Draft workflow: reads drafts_list/drafts_get, compose via "
-            "drafts_create and reply_draft (saved as a draft), and the gated "
-            "drafts_send of a stored draft, with bodies inline or "
+            "drafts_create and reply_draft (saved as a draft), revise with "
+            "drafts_update (read the draft with `drafts_get` before rewriting "
+            "text you did not author; attach adds files and detach removes "
+            "them by name or id), remove with the gated drafts_delete "
+            "(defaults to Trash; permanent: true cannot be undone), and the "
+            "gated drafts_send of a stored draft, with bodies inline or "
             "spool-staged under the send-dir gate. "
             + GATING_DOC
         ),
@@ -77,6 +82,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "drafts_get",
             "drafts_create",
             "reply_draft",
+            "drafts_update",
         ),
         "gated": tuple(sorted(tools.MAIL_TOOL.GATED_ACTIONS)),
         "filter": True,
@@ -140,9 +146,11 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 ],
                 "description": (
                     "Recipient: one address as a string, or a list of addresses "
-                    "(send, drafts_create and reply_draft). On a reply a supplied "
-                    "list replaces the derived To only when non-empty. At least "
-                    "one recipient across to, cc and bcc is required on send and "
+                    "(send, drafts_create, reply_draft and drafts_update). On a "
+                    "reply a supplied list replaces the derived To only when "
+                    "non-empty; on drafts_update the supplied list replaces the "
+                    "whole To list and an empty array clears it. At least one "
+                    "recipient across to, cc and bcc is required on send and "
                     "drafts_create; at most 100 combined."
                 ),
             },
@@ -151,10 +159,12 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "items": {"type": "string"},
                 "description": (
                     "Carbon-copy addresses as a list of strings (send, "
-                    "drafts_create and reply_draft). On a reply they are appended "
-                    "to the derived Cc, so a reply can gain a Cc but not drop "
-                    "one. Absent or an empty list adds nothing (send and "
-                    "drafts_create emit no --cc flag)."
+                    "drafts_create, reply_draft and drafts_update). On a reply "
+                    "they are appended to the derived Cc, so a reply can gain a "
+                    "Cc but not drop one; on drafts_update they replace the "
+                    "whole Cc list and an empty array clears it. Absent or an "
+                    "empty list adds nothing on send and drafts_create (they "
+                    "emit no --cc flag)."
                 ),
             },
             "bcc": {
@@ -162,35 +172,53 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "items": {"type": "string"},
                 "description": (
                     "Blind-carbon-copy addresses as a list of strings (send, "
-                    "drafts_create and reply_draft), same rules as cc: appended "
-                    "to a reply's derived Bcc, and absent or empty adds nothing "
-                    "(send and drafts_create emit no --bcc flag)."
+                    "drafts_create, reply_draft and drafts_update), same rules "
+                    "as cc: appended to a reply's derived Bcc, replaced-and-"
+                    "cleared on drafts_update, and absent or empty adds nothing "
+                    "on send and drafts_create (they emit no --bcc flag)."
                 ),
             },
-            "subject": {"type": "string", "description": "Subject line (send)"},
+            "subject": {
+                "type": "string",
+                "description": (
+                    "Subject line (send, drafts_create and drafts_update). "
+                    "Required on send; on drafts_create present and a string "
+                    "(it may be empty); on drafts_update optional, an empty "
+                    "string is legal (the envelope then omits name)."
+                ),
+            },
             "body": {
                 "type": "string",
-                "description": "Body text, required, piped over stdin (send, drafts_create and reply_draft)",
+                "description": (
+                    "Body text, piped over stdin (required on send, "
+                    "drafts_create and reply_draft; optional on drafts_update, "
+                    "where omitting it leaves the stored body untouched)"
+                ),
             },
             "format": {
                 "type": "string",
                 "enum": ["text", "html"],
                 "description": (
-                    "Body format: text sends the body as plain text; html sends it "
-                    "as an HTML body (the caller renders it). Applies to send, "
-                    "drafts_create and reply_draft only. Absent keeps the action's "
-                    "current shape: plain text for send and drafts_create, and the "
-                    "original message's shape for reply_draft."
+                    "Body format: text sends the body as plain text; html sends "
+                    "it as an HTML body (the caller renders it). Applies to "
+                    "send, drafts_create, reply_draft and drafts_update. Absent "
+                    "keeps the action's current shape: plain text for send and "
+                    "drafts_create, the original message's shape for "
+                    "reply_draft, and the stored body type on drafts_update. "
+                    "On drafts_update the flag is tri-state: text emits "
+                    "--html=false and html emits --html; format requires a "
+                    "body in the same call."
                 ),
             },
             "body_path": {
                 "type": "string",
                 "description": (
-                    "Spool path under /srv/mcp_files/send whose contents become the "
-                    "body (drafts_create and reply_draft): the wrapper reads the file "
-                    "and pipes it over stdin, under the same containment gate and "
-                    "200 MiB cap as the attach list. Exactly one of `body` and "
-                    "`body_path` must be present"
+                    "Spool path under /srv/mcp_files/send whose contents become "
+                    "the body (drafts_create, reply_draft and drafts_update): "
+                    "the wrapper reads the file and pipes it over stdin, under "
+                    "the same containment gate and 200 MiB cap as the attach "
+                    "list. Exactly one of `body` and `body_path` must be "
+                    "present"
                 ),
             },
             "everyone": {
@@ -220,16 +248,41 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "Spool paths to attach (send, drafts_create and reply_draft). "
-                    "Every path must resolve under "
+                    "Spool paths to attach (send, drafts_create, reply_draft "
+                    "and drafts_update). Every path must resolve under "
                     "/srv/mcp_files/send and exist as a regular file; the total "
                     "size across one call is capped at 209,715,200 bytes. The "
                     "attachment is named after the staged file's basename; the "
-                    "MIME type follows the extension. Absent or an explicit empty "
-                    "list adds no attachments, for a plain send, draft create "
-                    "or reply. Any present non-list value (a stringified path, a "
-                    "boolean, a number) is a shape refusal, never treated as no "
-                    "attachments."
+                    "MIME type follows the extension. Absent or an explicit "
+                    "empty list adds no attachments, for a plain send, draft "
+                    "create, reply or update; on drafts_update a non-empty "
+                    "attach adds to the existing attachments and an empty list "
+                    "counts as no field. Any present non-list value (a "
+                    "stringified path, a boolean, a number) is a shape "
+                    "refusal, never treated as no attachments."
+                ),
+            },
+            "detach": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Attachment names or ids to remove on drafts_update, "
+                    "passed verbatim to --detach and resolved against the "
+                    "loaded draft before any mutation. Not paths and not "
+                    "gate-checked; a name shared by two attachments is refused "
+                    "by the CLI (exit 4) with the candidate ids, so detach by "
+                    "id. Non-empty list; attach and detach in one call is the "
+                    "rename recipe (name is the staged basename)."
+                ),
+            },
+            "permanent": {
+                "type": "boolean",
+                "description": (
+                    "drafts_delete: false (default) moves the drafts to Trash "
+                    "through `mail messages trash`, restorable from the Proton "
+                    "client; true permanently deletes them through `mail "
+                    "drafts delete`, which cannot be undone. Any non-boolean "
+                    "refuses."
                 ),
             },
             "refs": {
@@ -239,7 +292,9 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                     "Explicit message ids for a bulk gated action (exclusive "
                     "with filter); for mailbox_delete/mailbox_reorder the "
                     "folder or label references, ids preferred (a name is "
-                    "resolved by the wrapper before the call, at most 100)"
+                    "resolved by the wrapper before the call, at most 100); "
+                    "for drafts_delete the draft ids only (strings, at least "
+                    "one, at most 150)"
                 ),
             },
             "into": {"type": "string", "description": "Destination folder (move)"},

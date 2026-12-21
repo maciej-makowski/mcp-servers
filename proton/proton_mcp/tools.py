@@ -386,7 +386,7 @@ def _drafts_body_chain(action: str, params: dict) -> tuple[str | None, str | Non
     return text, None
 
 
-MAIL_FORMAT_ACTIONS = frozenset({"send", "drafts_create", "reply_draft"})
+MAIL_FORMAT_ACTIONS = frozenset({"send", "drafts_create", "reply_draft", "drafts_update"})
 FORMAT_VALUES = ("text", "html")
 
 # --- recipients parity (design §5 rule 5, §6) --------------------------------
@@ -475,7 +475,66 @@ def _recipient_flags(lists: dict[str, list[str]]) -> list[str]:
 # refusal.
 
 
-ATTACH_ACTIONS = frozenset({"send", "drafts_create", "reply_draft"})
+ATTACH_ACTIONS = frozenset(
+    {"send", "drafts_create", "reply_draft", "drafts_update"}
+)
+
+DRAFTS_DELETE_REF_CAP = 150
+
+
+def _detach_error(action: str, detach) -> str | None:
+    """Shape check for `detach`: a list of non-empty strings (attachment
+    names or ids, passed verbatim to --detach; not paths, not gate-checked)."""
+    if not isinstance(detach, list):
+        return (
+            f"{action}: 'detach' must be a list of attachment names or ids, "
+            f"got {type(detach).__name__}"
+        )
+    bad = [d for d in detach if not isinstance(d, str) or not d]
+    if bad:
+        return (
+            f"{action}: 'detach' items must be non-empty strings, got: "
+            + ", ".join(type(d).__name__ for d in bad[:3])
+        )
+    return None
+
+
+def _drafts_delete_refs_error(action: str, params: dict) -> str | None:
+    """Rule 9: drafts_delete `refs` is present, a list, non-empty, at most 150
+    entries, every entry a non-empty string (deliberately stricter than the
+    shipped `_refs_error`, which also accepts ints)."""
+    if "refs" not in params:
+        return f"{action} requires 'refs' (a list of draft ids)"
+    refs = params["refs"]
+    if not isinstance(refs, list):
+        return (
+            f"{action}: 'refs' must be a list of draft ids, "
+            f"got {type(refs).__name__}"
+        )
+    if not refs:
+        return f"{action} requires at least one draft id in 'refs'"
+    bad = [r for r in refs if not isinstance(r, str) or not r]
+    if bad:
+        return (
+            f"{action}: every 'refs' entry must be a non-empty string, got: "
+            + ", ".join(type(r).__name__ for r in bad[:3])
+        )
+    if len(refs) > DRAFTS_DELETE_REF_CAP:
+        return (
+            f"{action} accepts at most {DRAFTS_DELETE_REF_CAP} draft ids per "
+            f"call, got {len(refs)}"
+        )
+    return None
+
+
+def _draft_preview_row(row: dict) -> dict:
+    """The drafts_delete listing row shape: id, subject, from_address, time,
+    num_attachments; absent keys omitted (the _mailbox_row precedent)."""
+    return {
+        k: row[k]
+        for k in ("id", "subject", "from_address", "time", "num_attachments")
+        if k in row
+    }
 
 
 def _cross_action_param_error(action: str, params: dict) -> str | None:
@@ -488,7 +547,23 @@ def _cross_action_param_error(action: str, params: dict) -> str | None:
     if "attach" in params and action not in ATTACH_ACTIONS:
         return (
             f"{action}: 'attach' does not apply to this action; attach is "
-            "accepted on send, drafts_create and reply_draft"
+            "accepted on send, drafts_create, reply_draft and drafts_update"
+        )
+    if "detach" in params and action != "drafts_update":
+        return (
+            f"{action}: 'detach' does not apply to this action; detach is "
+            "accepted on drafts_update only"
+        )
+    if "permanent" in params and action != "drafts_delete":
+        return (
+            f"{action}: 'permanent' does not apply to this action; permanent "
+            "is accepted on drafts_delete only"
+        )
+    if action == "drafts_delete" and ("filter" in params or "all" in params):
+        return (
+            f"{action}: 'filter' and 'all' do not apply to drafts_delete; "
+            "pass the draft ids in 'refs' (a filter would trash drafts the "
+            "membership check never saw and the preview never showed)"
         )
     return None
 
@@ -728,6 +803,7 @@ class MailTool(_BaseTool):
     GATED_ACTIONS = frozenset(
         {
             "send", "move", "label", "unlabel", "mark", "trash", "drafts_send",
+            "drafts_delete",
             "mailbox_create", "mailbox_update", "mailbox_delete", "mailbox_reorder",
         }
     )
@@ -777,7 +853,7 @@ class MailTool(_BaseTool):
         value = params.get("format")
         if value == "html":
             return ["--html"]
-        if value == "text" and action == "reply_draft":
+        if value == "text" and action in ("reply_draft", "drafts_update"):
             return ["--html=false"]
         return []
 
@@ -952,7 +1028,143 @@ class MailTool(_BaseTool):
                 stdin_text=stdin_text,
                 timeout=300 if paths else None,
             )
+        if action == "drafts_update":
+            # The partial-overlay editor (design §3.1, §5-§6). Ungated: it
+            # takes the _read path only, and every mutating argv carries --yes
+            # (D1). Local validation runs before any CLI call; the membership
+            # read is the last pre-flight, and its failure rides through
+            # untagged.
+            err = _drafts_ref_error(action, params)
+            if err:
+                return self._validation_error(err)
+            if "subject" in params and not isinstance(params["subject"], str):
+                return self._validation_error(
+                    f"{action}: 'subject' must be a string, got "
+                    f"{type(params['subject']).__name__}"
+                )
+            lists, err = _recipient_lists(action, params)
+            if err:
+                return self._validation_error(err)
+            has_body = "body" in params or "body_path" in params
+            if "format" in params and not has_body:
+                return self._validation_error(
+                    f"{action}: 'format' requires a body in the same call "
+                    "(pass 'body' or 'body_path')"
+                )
+            stdin_text = None
+            if has_body:
+                stdin_text, err = _drafts_body_chain(action, params)
+                if err:
+                    return self._validation_error(err)
+            paths, err = _attach_paths(action, params)
+            if err:
+                return self._validation_error(err)
+            detach: list[str] = []
+            if "detach" in params:
+                err = _detach_error(action, params["detach"])
+                if err:
+                    return self._validation_error(err)
+                detach = list(params["detach"])
+            has_mutable = (
+                any(
+                    k in params
+                    for k in (
+                        "subject", "to", "cc", "bcc", "body", "body_path", "format",
+                    )
+                )
+                or bool(paths)
+                or bool(detach)
+            )
+            if not has_mutable:
+                return self._validation_error(
+                    f"{action} requires at least one of 'subject', 'to', 'cc', "
+                    "'bcc', 'body', 'body_path', 'format', or a non-empty "
+                    "'attach' or 'detach'"
+                )
+            _rows, failure = self._drafts_membership(action, [params["id"]])
+            if failure is not None:
+                return failure
+            args = ["mail", "drafts", "update", "--yes"]
+            if "subject" in params:
+                args += ["--subject", params["subject"]]
+            for key, flag in RECIPIENT_KEYS:
+                if key not in lists:
+                    continue
+                if lists[key]:
+                    for address in lists[key]:
+                        args += [flag, address]
+                else:
+                    # An empty value clears the list while the flag still
+                    # counts as set (`--cc=` parses to no recipients).
+                    args.append(f"{flag}=")
+            args += [f"--attach={p}" for p in paths]
+            for item in detach:
+                args += ["--detach", item]
+            if has_body:
+                args += ["--body", "-"]
+            args += self._format_flags(action, params)
+            args += ["--", params["id"]]
+            return self._run(
+                args,
+                stdin_text=stdin_text,
+                timeout=300 if paths else None,
+            )
         raise ValueError(f"unknown read action {action!r} for mail")
+
+    def _drafts_membership(
+        self, action: str, refs: list[str]
+    ) -> tuple[list[dict] | None, dict | None]:
+        """One `mail drafts list --limit 0` read, matched by id (§5 rule 1).
+
+        Returns (preview rows, None) or (None, result). A failed or
+        unparseable listing read is returned unchanged, never reported as a
+        refusal (an empty row set must not read as "your draft does not
+        exist"). A ref absent from the listing refuses with its id and
+        "not a draft".
+        """
+        res = self._run(["mail", "drafts", "list", "--limit", "0"])
+        if not res.get("success"):
+            return None, res
+        data = res.get("data")
+        rows = data.get("drafts") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return None, res
+        by_id = {
+            str(r.get("id")): r for r in rows if isinstance(r, dict) and "id" in r
+        }
+        resolved: list[dict] = []
+        for ref in refs:
+            row = by_id.get(ref)
+            if row is None:
+                return None, self._validation_error(
+                    f"{action}: {ref!r} is not a draft (not found in the "
+                    "Drafts listing); drafts_list shows draft ids"
+                )
+            resolved.append(_draft_preview_row(row))
+        return resolved, None
+
+    def _preview_extra(
+        self, action: str, params: dict, preview: dict, extra: dict | None
+    ) -> dict | None:
+        """Drafts-delete preview fields (design §7): permanent at the top
+        level, and the operational next_step wording on a successful preview.
+        """
+        if action != "drafts_delete":
+            return extra
+        permanent = params.get("permanent") is True
+        out = dict(extra or {})
+        out["permanent"] = permanent
+        if preview.get("success") and not preview.get("validation"):
+            out["next_step"] = (
+                "Nothing changed. Ask user to approve, then call again with "
+                "confirm=true; "
+                + (
+                    "confirming cannot be undone."
+                    if permanent
+                    else "the drafts move to Trash and can be restored."
+                )
+            )
+        return out
 
     # -- mail folders and labels (design §3.1-§3.4) --------------------------
 
@@ -1282,6 +1494,59 @@ class MailTool(_BaseTool):
             out["note"] = "the number of files differs from the CLI's reported count"
         return out
 
+    def _drafts_delete(self, params: dict, dry_run: bool) -> dict:
+        """Gated draft deletion (design D2, §6-§7).
+
+        Defaults to Trash (`mail messages trash --yes -- REF...`, restorable);
+        `permanent: true` calls `mail drafts delete --yes -- REF...`, which no
+        Proton client can undo. Both argvs carry --yes, and refs are deduped
+        before the membership read and the call (matching kit.Select), so the
+        preview rows, the argv and `data.missing` all line up.
+        """
+        action = "drafts_delete"
+        err = _drafts_delete_refs_error(action, params)
+        if err:
+            return self._validation_error(err)
+        if "permanent" in params and not isinstance(params["permanent"], bool):
+            return self._validation_error(
+                f"{action}: 'permanent' must be a boolean, got "
+                f"{type(params['permanent']).__name__}"
+            )
+        permanent = params.get("permanent", False)
+        unique = list(dict.fromkeys(params["refs"]))
+        rows, failure = self._drafts_membership(action, unique)
+        if failure is not None:
+            return failure
+        if permanent:
+            args = ["mail", "drafts", "delete", "--yes", "--", *unique]
+        else:
+            args = ["mail", "messages", "trash", "--yes", "--", *unique]
+        res = self._run(args, dry_run=dry_run)
+        out = dict(res)
+        if dry_run:
+            # The preview rows join the runner result; a failed dry run (a
+            # deny policy in particular) carries no preview.drafts.
+            if res.get("success"):
+                out["drafts"] = rows
+            return out
+        data = out.get("data")
+        if out.get("success") and isinstance(data, dict):
+            data = dict(data)
+            data["drafts"] = rows
+            reported = data.get("ids")
+            reported_ids = (
+                {str(i) for i in reported} if isinstance(reported, list) else set()
+            )
+            data["missing"] = [r for r in unique if r not in reported_ids]
+            out["data"] = data
+            count = data.get("count")
+            out["applied"] = (
+                not isinstance(count, bool)
+                and isinstance(count, (int, float))
+                and int(count) == len(unique)
+            )
+        return out
+
     def _mutate(self, action: str, params: dict, dry_run: bool = False) -> dict:
         if action in MAILBOX_ACTIONS:
             return self._mailbox_mutate(action, params, dry_run)
@@ -1325,6 +1590,9 @@ class MailTool(_BaseTool):
             if err:
                 return self._validation_error(err)
             return self._run(["mail", "drafts", "send", "--", params["id"]], dry_run=dry_run)
+
+        if action == "drafts_delete":
+            return self._drafts_delete(params, dry_run)
 
         # Bulk actions: explicit refs OR a filter scope, never both.
         refs = params.get("refs")

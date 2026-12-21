@@ -52,6 +52,8 @@ CODE_MEANINGS = {
     3: "not-found",
     4: "ambiguous",
     5: "network-or-server-error",
+    6: "policy-denied",
+    7: "bug",
     130: "cancelled",
 }
 
@@ -64,6 +66,7 @@ def test_exit_code_map(recorder, code, meaning):
     assert r["meaning"] == meaning
     assert r["success"] is (code == 0)
     assert r["auth_required"] is (code == 2)
+    assert r["policy_denied"] is (code == 6)
 
 
 def test_success_with_json_data(recorder):

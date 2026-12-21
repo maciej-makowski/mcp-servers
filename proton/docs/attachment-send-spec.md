@@ -15,11 +15,13 @@ One gated action widened, nothing added to the action enum: `send` gains an
 optional `attach` parameter (a list of spool paths), so one call sends a body
 plus attachments. No separate draft action, no `send_with_attachments` action.
 
-**Attachment parity (PR C):** `attach` is no longer send-only. The same
-shared validation helper and `--attach=<resolved path>` forwarding now serve
-`drafts_create` and `reply_draft` too (see §3, §4 and §7 below), and a
-non-empty attach list gives all three composing actions the 300 s upload
-budget. `attach` on any other action is refused by the tool layer.
+**Attachment parity (PR C, extended by PR B):** `attach` is no longer
+send-only. The same shared validation helper and `--attach=<resolved path>`
+forwarding now serve `drafts_create` and `reply_draft` too (see §3, §4 and §7
+below), and PR B extends the same helper and forwarding to `drafts_update`
+(design: drafts edit/delete). A non-empty attach list gives all four composing
+actions the 300 s upload budget. `attach` on any other action is refused by
+the tool layer.
 
 Plus the change that makes the branch usable at all: the shipped send argv
 carried no `--body` flag, and the CLI reads stdin only when the `--body` value
@@ -87,7 +89,7 @@ v5.1.0 → upstream main, the compose path is byte-identical (no drift to fold).
 
 | Param | Type | Actions | Meaning |
 |---|---|---|---|
-| `attach` | array of strings, optional | send, drafts_create, reply_draft | Spool paths to attach. Every path must resolve under `/srv/mcp_files/send` and exist as a regular file; the total size across one call is capped at 209,715,200 bytes (200 MiB). The attachment is named after the staged file's basename; the MIME type follows the extension. Absent or an explicit empty list adds no attachments, for a plain send, draft create or reply. Any present non-list value (a stringified path, a boolean, a number) is a shape refusal, never treated as no attachments. |
+| `attach` | array of strings, optional | send, drafts_create, reply_draft, drafts_update | Spool paths to attach. Every path must resolve under `/srv/mcp_files/send` and exist as a regular file; the total size across one call is capped at 209,715,200 bytes (200 MiB). The attachment is named after the staged file's basename; the MIME type follows the extension. Absent or an explicit empty list adds no attachments, for a plain send, draft create, reply or update. Any present non-list value (a stringified path, a boolean, a number) is a shape refusal, never treated as no attachments. |
 | `body` | string, required | send | Existing key; the description gains "required". Validated non-empty at the wrapper (§1). |
 
 `subject` keeps its existing shape and validation; `to` was widened by the recipients-parity change to a string or an array of strings, and `cc`/`bcc` are arrays; at least one of `to`, `cc` and `bcc` is required (the send branch validates recipients first; section 4).

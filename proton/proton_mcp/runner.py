@@ -58,6 +58,8 @@ EXIT_MEANINGS = {
     3: "not-found",
     4: "ambiguous",
     5: "network-or-server-error",
+    6: "policy-denied",
+    7: "bug",
     130: "cancelled",
 }
 
@@ -75,6 +77,7 @@ def _result(
         "exit_code": exit_code,
         "meaning": meaning,
         "auth_required": exit_code == 2,
+        "policy_denied": exit_code == 6,
         "data": data,
         "raw": raw,
         "error": error,

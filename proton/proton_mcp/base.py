@@ -261,7 +261,9 @@ class _BaseTool:
                 return refusal
             if bool(params.get("confirm", False)):
                 return _result(refusal, applied=False, dry_run=False, action=action)
-            return _dry_run_envelope(action, refusal, self._format_echo(action, params))
+            return _dry_run_envelope(
+                action, refusal, self._dry_run_extra(action, params, refusal)
+            )
         scope_err = self._param_scope_error(action, params)
         if scope_err:
             refusal = self._validation_error(scope_err)
@@ -269,7 +271,9 @@ class _BaseTool:
                 return refusal
             if bool(params.get("confirm", False)):
                 return _result(refusal, applied=False, dry_run=False, action=action)
-            return _dry_run_envelope(action, refusal, self._format_echo(action, params))
+            return _dry_run_envelope(
+                action, refusal, self._dry_run_extra(action, params, refusal)
+            )
         if action not in self.GATED_ACTIONS:
             return self._read(action, params)
         confirm = bool(params.get("confirm", False))
@@ -286,7 +290,9 @@ class _BaseTool:
                 action=action,
             )
         res = self._mutate(action, params, dry_run=True)
-        return _dry_run_envelope(action, res, self._format_echo(action, params))
+        return _dry_run_envelope(
+            action, res, self._dry_run_extra(action, params, res)
+        )
 
     # -- internals overridden per family -------------------------------------
 
@@ -313,6 +319,22 @@ class _BaseTool:
         if action in self.FORMAT_ACTIONS and isinstance(params.get("format"), str):
             return {"format": params["format"]}
         return None
+
+    def _preview_extra(
+        self, action: str, params: dict, preview: dict, extra: dict | None
+    ) -> dict | None:
+        """Hook for per-action preview-envelope extras; a no-op by default."""
+        return extra
+
+    def _dry_run_extra(
+        self, action: str, params: dict, preview: dict
+    ) -> dict | None:
+        """The extra dict merged into a dry-run envelope: the format echo,
+        plus any per-action preview extras (drafts_delete's permanent and
+        next_step override)."""
+        return self._preview_extra(
+            action, params, preview, self._format_echo(action, params)
+        )
 
     # -- shared helpers -------------------------------------------------------
 

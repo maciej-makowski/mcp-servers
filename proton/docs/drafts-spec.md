@@ -72,7 +72,7 @@ delivery still passes the confirm gate.
   reply-all, CCing everyone who was on the message minus your own address.
   The new text sits above the quoted original; the wrapper never emits
   `--no-quote`, so an undecryptable parent surfaces as the CLI's own
-  phrased failure (exit 7, unmapped, §9). The saved envelope is
+  phrased failure (exit 7, a bug, §9). The saved envelope is
   `"action":"saved"`.
 - `mail messages get` resolves the ref as a message (draft ids pass
   through), decrypts, and emits the Full object (`id`, `subject`, `from`,
@@ -222,9 +222,13 @@ The body chain (drafts_create and reply_draft, in order):
 ## 5. Envelope contract
 
 The runner's structured result (`success`, `exit_code`, `meaning`,
-`auth_required`, `data`, `raw`, `error`) is the base everywhere. The CLI's
-own machine object passes through as `data` with no wrapper-derived keys
-(nothing here needs deriving, the send spec's rule):
+`auth_required`, `policy_denied`, `data`, `raw`, `error`) is the base
+everywhere. The CLI's own machine object passes through as `data`; the
+drafts actions add no derived keys, while the gated `drafts_delete` adds four:
+the listing rows on both paths (`preview.drafts`, `data.drafts`), `data.missing`
+on the confirming call, and the `permanent` and `next_step` pair on the preview
+envelope. (`drafts_update` and `drafts_delete` are specified in the drafts
+edit/delete design; their argv, validation and envelope details live there.)
 
 ```json
 drafts_create  data: {"action": "created", "count": 1, "dry_run": false,
@@ -270,12 +274,12 @@ envelope names exactly which stored draft will go out.
   `--attach` are wired on `drafts_create` and `reply_draft` when the caller
   supplies them; the wrapper emits no recipient or attachment flag the caller
   did not ask for.)
-- Conversation-level reply (`mail conversations reply --draft`),
-  `drafts update` (the partial-overlay editor), and a wrapper `drafts_delete`
-  action stay out of scope. Draft cleanup is operator-side: the CLI's drafts
-  delete is the Forever-class verb and stops for a `--yes` under
-  `--no-input`, so the runbook uses it as an operator step, or drafts leave
-  via the gated `trash`.
+- Conversation-level reply (`mail conversations reply --draft`) stays out of
+  scope. Draft editing (`drafts_update`, ungated) and deletion
+  (`drafts_delete`, gated, Trash by default with an explicit `permanent: true`
+  path) are implemented alongside this spec by the drafts edit/delete design;
+  the CLI's drafts delete is the Forever-class verb and the wrapper adds
+  `--yes` itself on both delete paths.
 
 ## 7. Timeouts
 
@@ -330,15 +334,16 @@ Exit codes map through the runner. What each means for these actions:
 - `5` network-or-server: any API failure mid-workflow; a failed create
   discards its half-built draft, and a failed delivery leaves the draft in
   place (the send failed, the draft is untouched).
-- `7` (unmapped): the undecryptable-parent reply; the CLI's phrased problem
-  rides `raw` with the `--no-quote` hint. The wrapper never emits
-  `--no-quote`, so this failure surfaces as the CLI's own text with an
-  unknown-exit structure.
-- `6` (unmapped): only reachable if a confirm policy appears on the box;
-  comes back as a structured unknown-exit failure.
+- `7` bug: the undecryptable-parent reply; the CLI's phrased problem
+  rides `raw` with the `--no-quote` hint (and any unclassified CLI error:
+  exit 7 is mapped to `bug`). The wrapper never emits `--no-quote`, so this
+  failure surfaces as the CLI's own text.
+- `6` policy-denied: refused by the confirmation policy, on the dry run as
+  well as the confirming call; `policy_denied: true` rides the error envelope
+  with `data: null` and no preview rows.
 - Runner timeout: a structured failure naming the args; a killed create or
   reply can leave a half-built draft (the discard is in-process). The agent
-  finds it with `drafts_list` and cleanup is operator-side (§6).
+  finds it with `drafts_list` and cleans it up with the gated `drafts_delete`.
 
 ## 10. Test map (23 named tests)
 
@@ -413,11 +418,11 @@ and land with it.
   size, not the joint wrapper+CLI memory peak (one body near 200 MiB risks
   an OOM kill inside MemoryMax=384M); the gate-to-open retarget window is
   disclosed, not engineered (the agent-authored tmpfs spool); a runner
-  timeout can leave a half-built draft; exit codes 6 and 7 are unmapped in
-  the runner (structured unknown-exit failures with the CLI's text in
-  `raw`).
+  timeout can leave a half-built draft. Exit codes 6 and 7 are mapped in the
+  runner: 6 is `policy-denied` with `policy_denied: true`, and 7 is `bug`.
 - Out of scope (future increments, flag sets verified present):
   `--attach-inline` on create and reply, `--eml`,
   `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, the delivery
-  flags (`--send-at`, `--expires`, EO passwords), conversation-level reply,
-  `mail drafts update`, and a wrapper `drafts_delete` action.
+  flags (`--send-at`, `--expires`, EO passwords), and conversation-level
+  reply. (`drafts_update` and `drafts_delete` belong to the unified drafts
+  edit/delete design, not this increment.)

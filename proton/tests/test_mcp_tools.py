@@ -27,9 +27,9 @@ def test_action_enums_mirror_tool_layer():
                          "conversation_attachments_list",
                          "conversation_attachments_download",
                          "drafts_list", "drafts_get", "drafts_create",
-                         "reply_draft",
+                         "reply_draft", "drafts_update",
                          "send", "move", "label", "unlabel", "mark", "trash",
-                         "drafts_send",
+                         "drafts_send", "drafts_delete",
                          "mailbox_create", "mailbox_update", "mailbox_delete",
                          "mailbox_reorder"}
     cal = srv.INPUT_SCHEMAS["proton_calendar"]["properties"]["action"]["enum"]
@@ -300,9 +300,9 @@ def test_proton_mail_schema_send_attach_param():
                          "conversation_attachments_list",
                          "conversation_attachments_download",
                          "drafts_list", "drafts_get", "drafts_create",
-                         "reply_draft",
+                         "reply_draft", "drafts_update",
                          "send", "move", "label", "unlabel", "mark", "trash",
-                         "drafts_send",
+                         "drafts_send", "drafts_delete",
                          "mailbox_create", "mailbox_update", "mailbox_delete",
                          "mailbox_reorder"}
     props = srv.INPUT_SCHEMAS["proton_mail"]["properties"]["params"]["properties"]
@@ -318,7 +318,9 @@ def test_proton_mail_schema_send_attach_param():
     ):
         assert needle in attach["description"], needle
     assert props["body"]["description"] == (
-        "Body text, required, piped over stdin (send, drafts_create and reply_draft)"
+        "Body text, piped over stdin (required on send, drafts_create and "
+        "reply_draft; optional on drafts_update, where omitting it leaves the "
+        "stored body untouched)"
     )
     spec = srv.TOOL_SPECS["proton_mail"]
     assert "`attach` list of spool send-dir paths" in spec["description"]
@@ -401,8 +403,44 @@ def test_schema_string_updates_ridden():
         "Message, conversation or draft reference (get, attachment and drafts actions)"
     )
     assert props["body"]["description"] == (
-        "Body text, required, piped over stdin (send, drafts_create and reply_draft)"
+        "Body text, piped over stdin (required on send, drafts_create and "
+        "reply_draft; optional on drafts_update, where omitting it leaves the "
+        "stored body untouched)"
     )
+
+
+def test_proton_mail_schema_pr_b_actions_and_descriptions():
+    """PR B schema (design §9 test 20): the enum carries drafts_update and
+    drafts_delete; drafts_delete is gated and drafts_update is a read; the
+    rewritten descriptions name drafts_update/drafts_delete and the tri-state
+    format rule; detach and permanent are present; the gated enumeration and
+    the draft workflow sentence name drafts_delete/drafts_update."""
+    spec = srv.TOOL_SPECS["proton_mail"]
+    schema = srv.INPUT_SCHEMAS["proton_mail"]
+    enum = schema["properties"]["action"]["enum"]
+    assert "drafts_update" in enum and "drafts_delete" in enum
+    gated = set(spec["gated"])
+    assert "drafts_delete" in gated and "drafts_update" not in gated
+    assert "drafts_update" in spec["reads"]
+    props = schema["properties"]["params"]["properties"]
+    assert props["detach"]["type"] == "array"
+    assert props["detach"]["items"] == {"type": "string"}
+    assert props["permanent"]["type"] == "boolean"
+    for key in ("format", "subject", "body", "body_path", "attach", "refs"):
+        assert "drafts_update" in props[key]["description"] or (
+            "drafts_delete" in props[key]["description"]
+        ), key
+    assert "tri-state" in props["format"]["description"]
+    assert "drafts_update" in props["format"]["description"]
+    assert "drafts_update" in props["body_path"]["description"]
+    assert "drafts_update" in props["attach"]["description"]
+    assert "drafts_delete" in props["refs"]["description"]
+    assert "150" in props["refs"]["description"]
+    assert "drafts_update" in props["to"]["description"]
+    assert "clears it" in props["to"]["description"]
+    assert "gated send/move/label/unlabel/mark/trash/drafts_delete" in spec["description"]
+    assert "`drafts_get` before rewriting text you did not author" in spec["description"]
+    assert "drafts_delete" in spec["description"]
 
 
 # --- folder management: schema and dispatch (design §3) -----------------------
