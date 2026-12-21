@@ -19,8 +19,8 @@ after the standing confirm gate.
 |---|---|---|
 | `drafts_list` | `mail drafts list [--sort time\|size] [--desc] [--limit N] [--page N]` | no |
 | `drafts_get` | `mail messages get -- REF` | no |
-| `drafts_create` | `mail drafts create --to TO --subject SUBJECT --body -` | no |
-| `reply_draft` | `mail messages reply --draft --body - [--everyone] -- REF` | no |
+| `drafts_create` | `mail drafts create [--to TO...] [--cc CC...] [--bcc BCC...] --subject SUBJECT --body -` | no |
+| `reply_draft` | `mail messages reply --draft --body - [--to TO...] [--cc CC...] [--bcc BCC...] [--everyone] -- REF` | no |
 | `drafts_send` | `mail drafts send -- REF` | yes |
 
 Rules the table follows: flags come first, then `--`, then positionals (the
@@ -106,7 +106,9 @@ claims here are checked against a checksum-verified v5.1.0 release binary's
 | Param | Type | Actions | Meaning |
 |---|---|---|---|
 | `id` | string, required | drafts_get, reply_draft, drafts_send | The draft or message reference, id-first (from `drafts_list` rows or a prior create). Reuses the existing key; its description widened to "Message, conversation or draft reference (get, attachment and drafts actions)". |
-| `to` | string, required | drafts_create | One recipient address (the CLI accepts repeatable `--to`; one is wired). |
+| `to` | string or array of strings, optional | drafts_create, reply_draft, send | Recipient(s): one address as a string or a full To list as an array. Optional because a Cc-only message is legal; at least one recipient across `to`, `cc` and `bcc` is required on `drafts_create` and `send`. On `reply_draft` a non-empty list replaces the derived To; at most 100 addresses across the three lists. |
+| `cc` | array of strings, optional | drafts_create, reply_draft, send | Carbon copy. On `reply_draft` appended to the derived Cc; absent or an empty list adds nothing (no `--cc` flag on `drafts_create` and `send`). |
+| `bcc` | array of strings, optional | drafts_create, reply_draft, send | Blind carbon copy, same rules as `cc`. |
 | `subject` | string, required | drafts_create | Subject line; present but may be empty (the CLI does not require one). |
 | `body` | string | drafts_create, reply_draft | Inline body text, piped over stdin as `--body -`. For reply_draft this is the new text placed above the quoted original. Exactly one of `body` and `body_path` must be present. |
 | `body_path` | string | drafts_create, reply_draft | A spool path under `/srv/mcp_files/send` whose contents become the body: the wrapper reads the file and pipes it over stdin. Gated and capped exactly like the attach paths (§4). |
@@ -127,17 +129,20 @@ Validation chains (in order; each refusal is a structured validation error,
 2. `drafts_get`, `reply_draft`, `drafts_send`: `id` present and a non-empty
    string (lists, ints and booleans refused, the `_refs_error` boundary
    lesson; the download actions set the wording).
-3. `drafts_create`: `to` present and non-empty; `subject` present and a
-   string (a present empty subject passes to argv); then the body chain
-   below. The `to`-required rule diverges from the CLI on purpose: the CLI
-   creates recipient-less drafts happily, the wrapper does not, so the
-   workflow it exposes is always completable and `drafts_send`'s
-   no-recipients refusal is unreachable through the wrapper.
+3. `drafts_create`: at least one recipient across `to`, `cc` and `bcc`; `to`
+   is a string or a list of non-empty strings, `cc` and `bcc` are lists of
+   non-empty strings, at most 100 entries combined (an empty entry refuses,
+   and an empty list on its own is not a recipient); `subject` present and a string (a present empty subject
+   passes to argv); then the body chain below. The at-least-one-recipient rule
+   keeps the workflow the wrapper exposes always completable and
+   `drafts_send`'s no-recipients refusal unreachable through the wrapper; a
+   Cc-only draft is legal, matching the CLI's `Content.HasRecipients()`.
 4. `reply_draft`: the `id` check first, then `everyone`, when the key is
    present, must be a boolean: any non-boolean value refuses, falsy ones
    included, with no silent coercion (a non-boolean riding as off would be
-   indistinguishable from a caller error); then the body chain (the
-   parameter-shape-first order, parity with rule 3).
+   indistinguishable from a caller error); then the recipient lists (shape
+   only, per §3 — a reply derives its own recipients, so none is required);
+   then the body chain (the parameter-shape-first order, parity with rule 3).
 
 The body chain (drafts_create and reply_draft, in order):
 
@@ -196,9 +201,10 @@ The body chain (drafts_create and reply_draft, in order):
   chain's remaining syscalls (isfile, getsize, then open) inside a single
   MCP call, and the send spec discloses the same residual for its chain.
 - `drafts_create` emits no `--` (no positionals); `reply_draft` emits
-  `--draft --body -`, then `--everyone` when truthy, then `--`, then the
-  ref. The body always rides stdin (`--body -`, the runner's `stdin_text`),
-  never argv.
+  `--draft --body -`, then its format flags when a `format` is supplied, then
+  `--to`/`--cc`/`--bcc` for the recipient lists supplied, then `--everyone`
+  when truthy, then `--`, then the ref. The body always rides stdin
+  (`--body -`, the runner's `stdin_text`), never argv.
 
 ## 5. Envelope contract
 
@@ -241,20 +247,21 @@ envelope names exactly which stored draft will go out.
 - The four ungated actions never carry `--dry-run` in any case (the
   download precedent).
 - The wrapper never emits, per action: on `drafts_send`, `--send-at`,
-  `--expires`, `--eo-password-file`, `--eo-password-hint`; on
-  `reply_draft`, `--to`, `--cc`, `--bcc`, `--attach`, `--attach-inline`,
-  `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`,
-  `--no-quote`, or any delivery or EO flag; on `drafts_create`, `--cc`,
-  `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`,
-  `--no-signature`, `--request-receipt`. Each unwired flag needs its own
-  pass; none blocks this one. An EO password would demand a prompt the
-  runner cannot answer; unwired regardless.
-- Repeatable recipients beyond one `--to`, conversation-level reply
-  (`mail conversations reply --draft`), `drafts update` (the partial-overlay
-  editor), and a wrapper `drafts_delete` action stay out of scope. Draft
-  cleanup is operator-side: the CLI's drafts delete is the Forever-class
-  verb and stops for a `--yes` under `--no-input`, so the runbook uses it
-  as an operator step, or drafts leave via the gated `trash`.
+  `--expires`, `--eo-password-file`, `--eo-password-hint`; on `reply_draft`,
+  `--attach`, `--attach-inline`, `--eml`, `--from`,
+  `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO
+  flag; on `drafts_create`, `--attach`, `--attach-inline`, `--eml`,
+  `--from`, `--no-signature`, `--request-receipt`. Each unwired flag needs
+  its own pass; none blocks this one. An EO password would demand a prompt
+  the runner cannot answer; unwired regardless. (`--to`, `--cc` and `--bcc`
+  are wired on `drafts_create` and `reply_draft` when the caller supplies
+  them; the wrapper emits no recipient flag the caller did not ask for.)
+- Conversation-level reply (`mail conversations reply --draft`),
+  `drafts update` (the partial-overlay editor), and a wrapper `drafts_delete`
+  action stay out of scope. Draft cleanup is operator-side: the CLI's drafts
+  delete is the Forever-class verb and stops for a `--yes` under
+  `--no-input`, so the runbook uses it as an operator step, or drafts leave
+  via the gated `trash`.
 
 ## 7. Timeouts
 
@@ -343,8 +350,8 @@ The spool fixture repoints the gate root at a tmp dir, so no test touches
 | 12 | `test_drafts_send_gated_flow` | confirm=false produces the preview envelope with `--dry-run` in the prepended region and `data.ids` present; confirm=true runs without `--dry-run`; the dry-run argv check refuses a dropped flag |
 | 13 | `test_drafts_send_argv` | exact `mail drafts send -- <id>` |
 | 14 | `test_drafts_send_forbidden_flags_sweep` | no argv carries `--send-at`, `--expires`, `--eo-password-file`, or `--eo-password-hint` |
-| 15 | `test_reply_draft_forbidden_flags_sweep` | no argv carries `--to`, `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO flag; `--draft` always present |
-| 16 | `test_drafts_create_forbidden_flags_sweep` | no argv carries `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, or `--request-receipt` |
+| 15 | `test_reply_draft_forbidden_flags_sweep` | for calls supplying no recipients and no format: no argv carries `--to`, `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO flag; `--draft` always present |
+| 16 | `test_drafts_create_forbidden_flags_sweep` | for calls supplying a bare `to`, no `cc`/`bcc` and no format: no argv carries `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, or `--request-receipt` |
 | 17 | `test_ungated_drafts_never_dry_run_sweep` | no argv for the four ungated actions carries `--dry-run` in any case |
 | 18 | `test_drafts_envelope_passthrough` | the runner's `data` reaches the envelope unchanged for create, reply, send, list, and get |
 | 19 | `test_drafts_list_validation` | a non-integer `limit` or `page`, a boolean `limit` or `page`, a non-boolean `desc`, and a `sort` outside {time, size} each refuse; no junk path emits argv; valid shapes pass |
@@ -387,9 +394,8 @@ with it (forced by its own exact-set pin).
   timeout can leave a half-built draft; exit codes 6 and 7 are unmapped in
   the runner (structured unknown-exit failures with the CLI's text in
   `raw`).
-- Out of scope (future increments, flag sets verified present): repeatable
-  `--to`/`--cc`/`--bcc` beyond one recipient, `--attach`/`--attach-inline`
-  on create and reply, `--html`, `--eml`, `--from`, `--no-signature`,
-  `--request-receipt`, `--no-quote`, the delivery flags (`--send-at`,
-  `--expires`, EO passwords), conversation-level reply, `mail drafts
-  update`, and a wrapper `drafts_delete` action.
+- Out of scope (future increments, flag sets verified present):
+  `--attach`/`--attach-inline` on create and reply, `--eml`,
+  `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, the delivery
+  flags (`--send-at`, `--expires`, EO passwords), conversation-level reply,
+  `mail drafts update`, and a wrapper `drafts_delete` action.

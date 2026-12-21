@@ -25,8 +25,10 @@ past it as an empty body rather than a refusal).
 
 | Call | CLI verb argv (the runner prepends the global region) |
 |---|---|
-| `send`, no attachments | `mail messages send --to TO --subject SUBJECT --body -` |
-| `send` with attachments | `mail messages send --to TO --subject SUBJECT --body - --attach=<path1> --attach=<path2> ...` |
+| `send`, no attachments | `mail messages send [--to TO...] [--cc CC...] [--bcc BCC...] --subject SUBJECT --body -` |
+| `send` with attachments | `mail messages send [--to TO...] [--cc CC...] [--bcc BCC...] --subject SUBJECT --body - --attach=<path1> --attach=<path2> ...` |
+
+At least one of `--to`, `--cc` and `--bcc` is required on a send; each is repeatable.
 
 - `proton_mcp/tools.py`: rewritten send branch, the `ATTACH_SPOOL_ROOT` and
   `MAX_ATTACH_TOTAL_BYTES` constants, and the three attach helpers (§4).
@@ -82,7 +84,7 @@ v5.1.0 → upstream main, the compose path is byte-identical (no drift to fold).
 | `attach` | array of strings, optional | send | Spool paths to attach. Every path must resolve under `/srv/mcp_files/send` and exist as a regular file; the total size across one call is capped at 209,715,200 bytes (200 MiB). The sent attachment is named after the staged file's basename; the MIME type follows the extension. Absent or an explicit empty list: a plain send. Any present non-list value (a stringified path, a boolean, a number) is a shape refusal, never a plain send. |
 | `body` | string, required | send | Existing key; the description gains "required". Validated non-empty at the wrapper (§1). |
 
-`to` and `subject` keep their existing shape and validation.
+`subject` keeps its existing shape and validation; `to` was widened by the recipients-parity change to a string or an array of strings, and `cc`/`bcc` are arrays; at least one of `to`, `cc` and `bcc` is required (the send branch validates recipients first; section 4).
 
 Validation chain (D8, in order; each step a structured validation error,
 `success: false`, `validation: true`, `error` naming the path and the cause,
@@ -128,7 +130,8 @@ hidden one (§9); the design deliberately adds no second per-file number.
   spool root), mapped onto `_validation_error` (the wrapper's established
   pre-CLI refusal shape) rather than a raised exception.
 - `_attach_files_error`: the regular-file check (chain step 3), post-gate.
-- The send branch validates `to`/`subject` first (unchanged), then the body
+- The send branch validates the recipient lists first (shape and the
+  at-least-one-across-`to`/`cc`/`bcc` rule), then `subject`, then the body
   non-empty, then the attach chain in §3's order. The check keys on
   `"attach" in params` (presence-keyed): an absent key and `attach: []` are
   the two plain-send forms, and the empty list keeps the plain send's default
@@ -168,11 +171,13 @@ key. A validation failure returns the validation error directly on
 
 - `send` stays in `GATED_ACTIONS`; the confirm gate, the dry-run argv check
   on the prepended prefix, and the preview-then-approve flow are unchanged.
-- The wrapper never emits: `--cc`, `--bcc`, `--attach-inline`, `--html`,
-  `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`,
-  `--expires`, or any EO password flag (an EO password would demand a prompt
-  the runner cannot answer; the CLI refuses cleanly rather than hanging, and
-  none of these flags is wired regardless). A send through this wrapper
+- With the recipient flags wired by the recipients-parity change (`--to`,
+  `--cc`, `--bcc`) and `--html` by the body-format change, the wrapper never
+  emits: `--attach-inline`, `--eml`, `--from`, `--no-signature`,
+  `--request-receipt`, `--send-at`, `--expires`, or any EO password flag (an EO
+  password would demand a prompt the runner cannot answer; the CLI refuses
+  cleanly rather than hanging, and none of these flags is wired regardless).
+  A send through this wrapper
   always delivers immediately, from the primary address, with the account's
   signature appended.
 - The dry-run preview still reads the attach files from disk: a stale spool
@@ -252,7 +257,7 @@ to tmp paths, so no test touches `/srv/mcp_files/send`.
 | 9 | `test_send_shape_error_on_bare_string_attach` | `attach: "<path>"` refuses (a stringified path must never become one argv element) |
 | 10 | `test_send_attach_timeout_seam` | attach-carrying send passes `timeout=300`; plain send passes no timeout (the 60 s default intact) |
 | 11 | `test_send_resolved_path_in_argv` | a symlink inside the root pointing deeper inside resolves; the argv carries the resolved target the CLI will actually read |
-| 12 | `test_send_forbidden_flags_sweep` | no send argv in any case carries `--cc`, `--bcc`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`, `--expires`, or any `--eo-password` flag |
+| 12 | `test_send_forbidden_flags_sweep` | for calls supplying a bare `to`, no `cc`/`bcc` and no format: no send argv carries `--cc`, `--bcc`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`, `--expires`, or any `--eo-password` flag |
 | 13 | `test_proton_mail_schema_send_attach_param` | enum unchanged; `attach` sits in `params` properties as an array of strings with the documented description; `confirm` remains a top-level argument of the gated tool |
 | 14 | `test_send_validation_order_pinning` | adjacent chain stages tripped together pin the order (cap monkeypatched small): containment beats existence; existence beats the cap; shape beats everything |
 
@@ -287,6 +292,6 @@ to tmp paths, so no test touches `/srv/mcp_files/send`.
   empty-body-with-attachments send stays unwired (the wrapper requires a
   non-empty body; relaxing it later is a one-line change).
 - Out of scope (future increments, flag set verified present): inline images
-  (`--attach-inline` + `--html`), multiple recipients (`--cc`/`--bcc`), the
+  (`--attach-inline` + `--html`), the
   delivery flags (`--send-at`, `--expires`, EO passwords), `--from`,
   `--no-signature`, `--request-receipt`, `--eml`, and wrapper drafts actions.

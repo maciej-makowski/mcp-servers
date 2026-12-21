@@ -132,7 +132,40 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                     "exactly, inline filter not applicable)"
                 ),
             },
-            "to": {"type": "string", "description": "Recipient address (send)"},
+            "to": {
+                "oneOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}},
+                ],
+                "description": (
+                    "Recipient: one address as a string, or a list of addresses "
+                    "(send, drafts_create and reply_draft). On a reply a supplied "
+                    "list replaces the derived To only when non-empty. At least "
+                    "one recipient across to, cc and bcc is required on send and "
+                    "drafts_create; at most 100 combined."
+                ),
+            },
+            "cc": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Carbon-copy addresses as a list of strings (send, "
+                    "drafts_create and reply_draft). On a reply they are appended "
+                    "to the derived Cc, so a reply can gain a Cc but not drop "
+                    "one. Absent or an empty list adds nothing (send and "
+                    "drafts_create emit no --cc flag)."
+                ),
+            },
+            "bcc": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Blind-carbon-copy addresses as a list of strings (send, "
+                    "drafts_create and reply_draft), same rules as cc: appended "
+                    "to a reply's derived Bcc, and absent or empty adds nothing "
+                    "(send and drafts_create emit no --bcc flag)."
+                ),
+            },
             "subject": {"type": "string", "description": "Subject line (send)"},
             "body": {
                 "type": "string",
