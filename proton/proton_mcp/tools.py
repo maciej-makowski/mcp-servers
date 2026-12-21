@@ -302,7 +302,7 @@ def _attach_paths(action: str, params: dict) -> tuple[list[str] | None, str | No
 
 # --- drafts actions: the shared ref check and the body chain (D8 order) ------
 #
-# The four ungated drafts actions validate their own shapes and never run the
+# The five ungated drafts actions validate their own shapes and never run the
 # CLI on a refusal; drafts_send reuses the same ref check behind the gate.
 
 

@@ -2050,8 +2050,9 @@ def test_drafts_create_validation(rec, params, needle):
 
 @pytest.mark.parametrize("action", ["drafts_create", "reply_draft"])
 def test_body_exclusivity(rec, spool, action):
-    """Test 9: both `body` and `body_path` refuse; neither refuses, on both
-    composing actions (upstream shape checks passing first)."""
+    """Test 9: both `body` and `body_path` refuse; neither refuses, on
+    `drafts_create` and `reply_draft` (the `drafts_update` body chain is covered by the update tests;
+    upstream shape checks passing first)."""
     staged = _staged(spool, "body.txt")
     if action == "drafts_create":
         base = {"to": "x@y.z", "subject": "Hi"}
@@ -2411,10 +2412,11 @@ def test_body_path_read_refusals(rec, spool, monkeypatch):
 
 @pytest.mark.parametrize("action", ["drafts_create", "reply_draft"])
 def test_body_and_everyone_shape_refusals(rec, spool, action):
-    """Test 23: an empty inline body string refuses on both composing
-    actions; a non-string body_path refuses; a zero-byte body_path file
-    refuses with the empty-body wording; everyone refuses on reply_draft for
-    any non-boolean, truthy or falsy; the CLI never runs in any case."""
+    """Test 23: an empty inline body string refuses on `drafts_create` and
+    `reply_draft` (the `drafts_update` body chain is covered by the update tests); a non-string
+    body_path refuses; a zero-byte body_path file refuses with the empty-body
+    wording; everyone refuses on reply_draft for any non-boolean, truthy or
+    falsy; the CLI never runs in any case."""
     base = {"to": "x@y.z", "subject": "Hi"} if action == "drafts_create" else {"id": "m9"}
 
     # Empty inline body (D6's non-empty-body guarantee, wrapper-enforced).

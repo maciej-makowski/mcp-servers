@@ -267,7 +267,7 @@ envelope names exactly which stored draft will go out.
   layer's tables, so `drafts_send` lands in `gated` automatically and the
   confirm property stays a top-level argument of the tool with default
   false.
-- The four ungated actions never carry `--dry-run` in any case (the
+- The five ungated drafts actions never carry `--dry-run` in any case (the
   download precedent).
 - The wrapper never emits, per action: on `drafts_send`, `--send-at`,
   `--expires`, `--eo-password-file`, `--eo-password-hint`; on `reply_draft`,
@@ -310,16 +310,21 @@ delivery POST and keeps the default.
   (string), `desc` (boolean), `page` (integer), `limit` (integer); the `id`
   description widens to "Message, conversation or draft reference (get,
   attachment and drafts actions)"; the `body` description widens to name
-  the drafts actions that require it.
+  the drafts actions that require it. With PR B, `extra_params` also gains
+  `detach` and `permanent`, and `subject`/`body`/`body_path`/`attach`/
+  `format`/`refs` descriptions are rewritten for the edit/delete actions.
 - The tool description gains one sentence: draft workflow reads
   drafts_list/drafts_get, compose via drafts_create and reply_draft, and
   the gated drafts_send of a stored draft, with bodies inline or
-  spool-staged under the send-dir gate.
+  spool-staged under the send-dir gate. With PR B it also gains the
+  revise/remove clauses naming `drafts_update` and `drafts_delete`.
 
 `proton/README.md`: the action table's `proton_mail` row gains the five
 actions in their columns (four reads, `drafts_send` gated), and one
 paragraph names the workflow: create or reply-as-draft, list/get to review,
-gated send to deliver, with the body_path gate and cap stated. Registered
+gated send to deliver, with the body_path gate and cap stated. With PR B
+the row also gains `drafts_update` (reads) and `drafts_delete` (gated), and
+the paragraph names revise/remove. Registered
 tool count stays 4; a gateway restart refreshes the schema, and in-session
 toolsets keep their start-time snapshot, so first real calls come from a
 fresh session.
@@ -380,13 +385,13 @@ The spool fixture repoints the gate root at a tmp dir, so no test touches
 | 14 | `test_drafts_send_forbidden_flags_sweep` | no argv carries `--send-at`, `--expires`, `--eo-password-file`, or `--eo-password-hint` |
 | 15 | `test_reply_draft_forbidden_flags_sweep` | for calls supplying no recipients and no format: no argv carries `--to`, `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO flag; `--draft` always present |
 | 16 | `test_drafts_create_forbidden_flags_sweep` | for calls supplying a bare `to`, no `cc`/`bcc` and no format: no argv carries `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, or `--request-receipt` |
-| 17 | `test_ungated_drafts_never_dry_run_sweep` | no argv for the four ungated actions carries `--dry-run` in any case |
+| 17 | `test_ungated_drafts_never_dry_run_sweep` | no argv for the four shipped ungated actions carries `--dry-run` in any case (`test_drafts_update_ungated_no_dry_run` covers `drafts_update`) |
 | 18 | `test_drafts_envelope_passthrough` | the runner's `data` reaches the envelope unchanged for create, reply, send, list, and get |
 | 19 | `test_drafts_list_validation` | a non-integer `limit` or `page`, a boolean `limit` or `page`, a non-boolean `desc`, and a `sort` outside {time, size} each refuse; no junk path emits argv; valid shapes pass |
 | 20 | `test_proton_mail_schema_carries_drafts_actions_and_params` | the enum carries the five new actions; `drafts_send` sits in `gated` (confirm covers it, default false); the four reads do not; the six new params carry their documented types |
 | 21 | `test_schema_string_updates_ridden` | the two shipped schema-string assertions §8's widening touches are updated to the new strings in the same PR (the `id` description literal and the `body` description literal), and this test pins the new literals |
 | 22 | `test_body_path_read_refusals` | the vanished refusal is pinned for both sub-windows, vanish before the stat and vanish between the stat and the read, each refusing with the vanished wording as a structured error; a non-UTF-8 file refuses with a structured error; the CLI never runs |
-| 23 | `test_body_and_everyone_shape_refusals` | an empty inline `body` refuses on both composing actions; a non-string `body_path` refuses; a zero-byte `body_path` file refuses with the empty-body wording; `everyone` refuses any non-boolean, truthy or falsy; the CLI never runs |
+| 23 | `test_body_and_everyone_shape_refusals` | an empty inline `body` refuses on `drafts_create` and `reply_draft` (the `drafts_update` body chain is covered by the update tests); a non-string `body_path` refuses; a zero-byte `body_path` file refuses with the empty-body wording; `everyone` refuses any non-boolean, truthy or falsy; the CLI never runs |
 
 The enum-mirror test's expected set grows accordingly, and the shipped
 exact-enum assertion in `test_proton_mail_schema_send_attach_param` grows
