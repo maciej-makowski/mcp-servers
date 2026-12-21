@@ -84,7 +84,7 @@ v5.1.0 → upstream main, the compose path is byte-identical (no drift to fold).
 | `attach` | array of strings, optional | send | Spool paths to attach. Every path must resolve under `/srv/mcp_files/send` and exist as a regular file; the total size across one call is capped at 209,715,200 bytes (200 MiB). The sent attachment is named after the staged file's basename; the MIME type follows the extension. Absent or an explicit empty list: a plain send. Any present non-list value (a stringified path, a boolean, a number) is a shape refusal, never a plain send. |
 | `body` | string, required | send | Existing key; the description gains "required". Validated non-empty at the wrapper (§1). |
 
-`subject` keeps its existing shape and validation; `to` was widened by the recipients-parity change to a string or an array of strings, and at least one of `to`, `cc` and `bcc` is required (validation chain below).
+`subject` keeps its existing shape and validation; `to` was widened by the recipients-parity change to a string or an array of strings, and `cc`/`bcc` are arrays; at least one of `to`, `cc` and `bcc` is required (the send branch validates recipients first; section 4).
 
 Validation chain (D8, in order; each step a structured validation error,
 `success: false`, `validation: true`, `error` naming the path and the cause,

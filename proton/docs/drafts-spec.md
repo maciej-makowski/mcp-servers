@@ -129,10 +129,10 @@ Validation chains (in order; each refusal is a structured validation error,
 2. `drafts_get`, `reply_draft`, `drafts_send`: `id` present and a non-empty
    string (lists, ints and booleans refused, the `_refs_error` boundary
    lesson; the download actions set the wording).
-3. `drafts_create`: at least one recipient across `to`, `cc` and `bcc`; each
-   recipient parameter is a string or a list of non-empty strings, at most 100
-   entries combined (an empty entry refuses, and an empty list on its own is
-   not a recipient); `subject` present and a string (a present empty subject
+3. `drafts_create`: at least one recipient across `to`, `cc` and `bcc`; `to`
+   is a string or a list of non-empty strings, `cc` and `bcc` are lists of
+   non-empty strings, at most 100 entries combined (an empty entry refuses,
+   and an empty list on its own is not a recipient); `subject` present and a string (a present empty subject
    passes to argv); then the body chain below. The at-least-one-recipient rule
    keeps the workflow the wrapper exposes always completable and
    `drafts_send`'s no-recipients refusal unreachable through the wrapper; a
@@ -141,8 +141,8 @@ Validation chains (in order; each refusal is a structured validation error,
    present, must be a boolean: any non-boolean value refuses, falsy ones
    included, with no silent coercion (a non-boolean riding as off would be
    indistinguishable from a caller error); then the recipient lists (shape
-   and the at-least-one-across-`to`/`cc`/`bcc` rule, per §3); then the body
-   chain (the parameter-shape-first order, parity with rule 3).
+   only, per §3 — a reply derives its own recipients, so none is required);
+   then the body chain (the parameter-shape-first order, parity with rule 3).
 
 The body chain (drafts_create and reply_draft, in order):
 
@@ -248,7 +248,7 @@ envelope names exactly which stored draft will go out.
   download precedent).
 - The wrapper never emits, per action: on `drafts_send`, `--send-at`,
   `--expires`, `--eo-password-file`, `--eo-password-hint`; on `reply_draft`,
-  `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`,
+  `--attach`, `--attach-inline`, `--eml`, `--from`,
   `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO
   flag; on `drafts_create`, `--attach`, `--attach-inline`, `--html`, `--eml`,
   `--from`, `--no-signature`, `--request-receipt`. Each unwired flag needs
@@ -350,7 +350,7 @@ The spool fixture repoints the gate root at a tmp dir, so no test touches
 | 12 | `test_drafts_send_gated_flow` | confirm=false produces the preview envelope with `--dry-run` in the prepended region and `data.ids` present; confirm=true runs without `--dry-run`; the dry-run argv check refuses a dropped flag |
 | 13 | `test_drafts_send_argv` | exact `mail drafts send -- <id>` |
 | 14 | `test_drafts_send_forbidden_flags_sweep` | no argv carries `--send-at`, `--expires`, `--eo-password-file`, or `--eo-password-hint` |
-| 15 | `test_reply_draft_forbidden_flags_sweep` | for calls supplying no recipients: no argv carries `--to`, `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO flag; `--draft` always present |
+| 15 | `test_reply_draft_forbidden_flags_sweep` | for calls supplying no recipients and no format: no argv carries `--to`, `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO flag; `--draft` always present |
 | 16 | `test_drafts_create_forbidden_flags_sweep` | for calls supplying no recipients: no argv carries `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, or `--request-receipt` |
 | 17 | `test_ungated_drafts_never_dry_run_sweep` | no argv for the four ungated actions carries `--dry-run` in any case |
 | 18 | `test_drafts_envelope_passthrough` | the runner's `data` reaches the envelope unchanged for create, reply, send, list, and get |
