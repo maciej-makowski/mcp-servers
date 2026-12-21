@@ -95,7 +95,7 @@ delivery still passes the confirm gate.
   consent prompt for the ordinary `Sent` action; the wrapper's own confirm
   gate is the operative gate for `drafts_send`.
 
-**Pin discipline:** any proton-cli upgrade re-verifies the five wired verbs
+**Pin discipline:** any proton-cli upgrade re-verifies the seven wired verbs
 (`mail drafts list/create/update/delete/send`, `mail messages reply`,
 `mail messages get`) against the new release's `--help` before the wrapper
 image ships it. All
@@ -132,9 +132,9 @@ Validation chains (in order; each refusal is a structured validation error,
    refused, the `_limit_error` rule); `sort`, when present, is `time` or
    `size`; `desc`, when present, is a boolean. `None` counts as absent for
    all four (the `_limit_error` rule treats `None` as absent).
-2. `drafts_get`, `reply_draft`, `drafts_send`: `id` present and a non-empty
-   string (lists, ints and booleans refused, the `_refs_error` boundary
-   lesson; the download actions set the wording).
+2. `drafts_get`, `reply_draft`, `drafts_send`, `drafts_update`: `id` present
+   and a non-empty string (lists, ints and booleans refused, the
+   `_refs_error` boundary lesson; the download actions set the wording).
 3. `drafts_create`: at least one recipient across `to`, `cc` and `bcc`; `to`
    is a string or a list of non-empty strings, `cc` and `bcc` are lists of
    non-empty strings, at most 100 entries combined (an empty entry refuses,
@@ -161,7 +161,7 @@ the action name. An absent key or `attach: []` is a plain call with no
 gives `drafts_create`, `reply_draft` and `drafts_update` the 300 s upload
 budget, matching `send` (`detach` alone does not widen it).
 
-The body chain (drafts_create and reply_draft, in order):
+The body chain (drafts_create, reply_draft and drafts_update, in order):
 
 1. Exclusivity: exactly one of `body` and `body_path` is present. Neither,
    or both, refuses.
@@ -370,9 +370,9 @@ The spool fixture repoints the gate root at a tmp dir, so no test touches
 | 4 | `test_drafts_create_argv_basic` | exact `mail drafts create --to <t> --subject <s> --body -`, stdin_text carrying the body |
 | 5 | `test_reply_draft_argv_basic` | exact `mail messages reply --draft --body - -- <id>`, stdin_text carrying the text |
 | 6 | `test_reply_draft_everyone_flag` | `--everyone` present when true, absent otherwise, always before the `--` |
-| 7 | `test_drafts_get_reply_send_ref_validation` | a missing, empty, non-string, list, and boolean `id` each refuse on all three ref-taking actions |
+| 7 | `test_drafts_get_reply_send_ref_validation` | a missing, empty, non-string, list, and boolean `id` each refuse on the three shipped ref-taking actions (test 25 covers `drafts_update`) |
 | 8 | `test_drafts_create_validation` | missing `to`, empty `to`, missing `subject`, non-string `subject` each refuse; subject present but empty passes to argv |
-| 9 | `test_body_exclusivity` | both `body` and `body_path` refuse; neither refuses, on both composing actions |
+| 9 | `test_body_exclusivity` | both `body` and `body_path` refuse; neither refuses, on the composing actions |
 | 10 | `test_body_path_gate` | out-of-root path, `..` traversal, outside-pointing symlink refuse with the companion's wording; a directory and the spool root refuse as not-a-regular-file |
 | 11 | `test_body_path_cap_and_content` | a file over the monkeypatched cap refuses with the total and cap named; at the cap the content rides stdin_text and the argv carries `--body -`; a file grown between the stat and the read refuses at the read with the same wording |
 | 12 | `test_drafts_send_gated_flow` | confirm=false produces the preview envelope with `--dry-run` in the prepended region and `data.ids` present; confirm=true runs without `--dry-run`; the dry-run argv check refuses a dropped flag |

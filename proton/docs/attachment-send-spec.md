@@ -223,8 +223,9 @@ therefore no longer send-only.
 `TOOL_SPECS["proton_mail"]`:
 
 - `extra_params` gains `attach` (array of strings, description per §3); the
-  `body` description gains "required"; no action enum change (`send` stays in
-  `gated`).
+  `body` description gains "required"; PR C's increment made no action enum
+  change (`send` stays in `gated`), and PR B later adds `drafts_update` to
+  `reads` and `drafts_delete` to `gated`.
 - The tool description names `send`, `drafts_create`, `reply_draft` and
   `drafts_update` for the optional `attach` list of spool send-dir paths (staged 0644), total
   attachment bytes capped at 200 MiB, paths outside `/srv/mcp_files/send`
@@ -233,8 +234,9 @@ therefore no longer send-only.
 `proton/README.md`: the confirm-gating flow's send example gains
 `"attach": ["/srv/mcp_files/send/report.pdf"]`, and the action-table
 paragraph gains one sentence on the attach contract (gate, cap, staging).
-The action table's `proton_mail` row is unchanged, because the action set is
-unchanged. A gateway restart refreshes the schema; in-session toolsets keep
+The action table's `proton_mail` row was unchanged in PR C's increment (PR B
+later adds `drafts_update` to the reads column and `drafts_delete` to the
+gated column). A gateway restart refreshes the schema; in-session toolsets keep
 their start-time snapshot, so first real calls come from a fresh session.
 
 ## 9. Error mapping

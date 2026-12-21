@@ -2008,7 +2008,8 @@ def test_recipients_validation(rec):
 @pytest.mark.parametrize("action", ["drafts_get", "reply_draft", "drafts_send"])
 def test_drafts_get_reply_send_ref_validation(rec, action, bad):
     """Test 7: a missing, empty, non-string, list, and boolean `id` each
-    refuse on all three ref-taking actions."""
+    refuse on the three shipped ref-taking actions (test 25 covers
+    `drafts_update`)."""
     params = {} if bad is None else {"id": bad}
     if action == "drafts_send":
         rec["proc"] = proc_json(_sent_draft_payload())

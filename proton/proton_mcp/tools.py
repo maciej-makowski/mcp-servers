@@ -849,7 +849,9 @@ class MailTool(_BaseTool):
         ``html`` is ``--html`` everywhere. ``text`` is the CLI's default for
         send and drafts create, so it needs nothing; a reply inherits the
         original's shape unless the flag is passed explicitly, so ``text``
-        there has to force it with ``--html=false``.
+        there has to force it with ``--html=false``. `drafts_update` may
+        target a stored HTML body, so it also forces ``--html=false`` when
+        ``format: text`` is supplied.
         """
         value = params.get("format")
         if value == "html":

@@ -156,7 +156,7 @@ def test_non_string_format_names_the_type(rec):
     assert "got int" in r["error"]
 
 
-def test_format_is_refused_on_an_action_outside_the_three(rec):
+def test_format_is_refused_on_an_action_outside_the_format_actions(rec):
     r = _call("list", {"format": "html"}, confirm=None)
     assert r["success"] is False
     assert "'format' does not apply to this action" in r["error"]
