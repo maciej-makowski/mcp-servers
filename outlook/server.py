@@ -17,7 +17,7 @@ import os
 
 from mcp.server.fastmcp import FastMCP
 
-from outlook_mcp import audit, calendar, graph, idle_refresh, mail, onedrive, tasks
+from outlook_mcp import audit, calendar, graph, idle_refresh, mail, onedrive, tasks, checklist as todo_checklist
 
 DEFAULT_HTTP_PORT = 8012
 _S = "outlook"
@@ -112,9 +112,14 @@ def tasks_list(list_id: str, completed: bool | None = None) -> str:
 @mcp.tool()
 @audit.log_call(_S, "tasks_create")
 def tasks_create(list_id: str, subject: str, due: str = "",
-                 importance: str = "normal") -> str:
-    """Create a To-Do task. WRITE operation."""
-    return json.dumps(tasks.create_task(list_id, subject, due or None, importance))
+                 importance: str = "normal",
+                 checklist: list[str] | None = None) -> str:
+    """Create a To-Do task. Optional checklist adds subtask items in one call. WRITE operation."""
+    task = tasks.create_task(list_id, subject, due or None, importance)
+    if checklist:
+        added = todo_checklist.add_items(list_id, task["id"], checklist)
+        return json.dumps({"task": task, "checklist": added})
+    return json.dumps(task)
 
 
 @mcp.tool()
@@ -132,6 +137,47 @@ def tasks_update(list_id: str, task_id: str, subject: str = "", due: str = "",
 def tasks_delete(list_id: str, task_id: str) -> str:
     """Delete a To-Do task. DESTRUCTIVE operation."""
     return json.dumps(tasks.delete_task(list_id, task_id))
+
+
+@mcp.tool()
+@audit.log_call(_S, "tasks_checklist_list")
+def tasks_checklist_list(list_id: str, task_id: str) -> str:
+    """List a task's checklist items. Read-only."""
+    return json.dumps(todo_checklist.list_items(list_id, task_id))
+
+
+@mcp.tool()
+@audit.log_call(_S, "tasks_checklist_add")
+def tasks_checklist_add(list_id: str, task_id: str, items: list[str],
+                        skip_existing: bool = False) -> str:
+    """Add checklist items to a task. WRITE operation."""
+    return json.dumps(todo_checklist.add_items(
+        list_id, task_id, items, skip_existing=skip_existing))
+
+
+@mcp.tool()
+@audit.log_call(_S, "tasks_checklist_update")
+def tasks_checklist_update(list_id: str, task_id: str, item_id: str,
+                           display_name: str = "",
+                           is_checked: bool | None = None) -> str:
+    """Update a checklist item (only provided fields). WRITE operation."""
+    item = todo_checklist.update_item(
+        list_id, task_id, item_id,
+        display_name=display_name or None, is_checked=is_checked)
+    if display_name and item.get("displayName") != display_name:
+        raise graph.GraphError(
+            0, f"displayName read-back mismatch: {item.get('displayName')!r}")
+    if is_checked is not None and bool(item.get("isChecked")) != is_checked:
+        raise graph.GraphError(
+            0, f"isChecked read-back mismatch: {item.get('isChecked')!r}")
+    return json.dumps(item)
+
+
+@mcp.tool()
+@audit.log_call(_S, "tasks_checklist_delete")
+def tasks_checklist_delete(list_id: str, task_id: str, item_id: str) -> str:
+    """Delete a checklist item. DESTRUCTIVE operation."""
+    return json.dumps(todo_checklist.delete_item(list_id, task_id, item_id))
 
 
 @mcp.tool()
