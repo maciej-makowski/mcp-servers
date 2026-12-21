@@ -226,9 +226,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                     "size across one call is capped at 209,715,200 bytes. The "
                     "attachment is named after the staged file's basename; the "
                     "MIME type follows the extension. Absent or an explicit empty "
-                    "list is a plain send, draft create or reply. Any present "
-                    "non-list value (a stringified path, a boolean, a number) is "
-                    "a shape refusal, never a plain send."
+                    "list adds no attachments, for a plain send, draft create "
+                    "or reply. Any present non-list value (a stringified path, a "
+                    "boolean, a number) is a shape refusal, never treated as no "
+                    "attachments."
                 ),
             },
             "refs": {

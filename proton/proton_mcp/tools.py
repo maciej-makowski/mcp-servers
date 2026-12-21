@@ -221,8 +221,8 @@ def _attach_shape_error(attach) -> str | None:
     """Shape check at the boundary (the _refs_error lesson applied at send):
     'attach' must be a list whose items are all non-empty strings. Booleans
     and integers are refused, never stringified; a present non-list value
-    (a stringified path, a boolean, a number) is a shape refusal, never a
-    plain send."""
+    (a stringified path, a boolean, a number) is a shape refusal, never
+    treated as no attachments."""
     if not isinstance(attach, list):
         return f"'attach' must be a list of spool paths, got {type(attach).__name__}"
     bad = [a for a in attach if not isinstance(a, str) or not a]
