@@ -25,8 +25,10 @@ past it as an empty body rather than a refusal).
 
 | Call | CLI verb argv (the runner prepends the global region) |
 |---|---|
-| `send`, no attachments | `mail messages send --to TO... [--cc CC...] [--bcc BCC...] --subject SUBJECT --body -` |
-| `send` with attachments | `mail messages send --to TO... [--cc CC...] [--bcc BCC...] --subject SUBJECT --body - --attach=<path1> --attach=<path2> ...` |
+| `send`, no attachments | `mail messages send [--to TO...] [--cc CC...] [--bcc BCC...] --subject SUBJECT --body -` |
+| `send` with attachments | `mail messages send [--to TO...] [--cc CC...] [--bcc BCC...] --subject SUBJECT --body - --attach=<path1> --attach=<path2> ...` |
+
+At least one of `--to`, `--cc` and `--bcc` is required on a send; each is repeatable.
 
 - `proton_mcp/tools.py`: rewritten send branch, the `ATTACH_SPOOL_ROOT` and
   `MAX_ATTACH_TOTAL_BYTES` constants, and the three attach helpers (§4).
@@ -82,7 +84,7 @@ v5.1.0 → upstream main, the compose path is byte-identical (no drift to fold).
 | `attach` | array of strings, optional | send | Spool paths to attach. Every path must resolve under `/srv/mcp_files/send` and exist as a regular file; the total size across one call is capped at 209,715,200 bytes (200 MiB). The sent attachment is named after the staged file's basename; the MIME type follows the extension. Absent or an explicit empty list: a plain send. Any present non-list value (a stringified path, a boolean, a number) is a shape refusal, never a plain send. |
 | `body` | string, required | send | Existing key; the description gains "required". Validated non-empty at the wrapper (§1). |
 
-`to` and `subject` keep their existing shape and validation.
+`subject` keeps its existing shape and validation; `to` was widened by the recipients-parity change to a string or an array of strings, and at least one of `to`, `cc` and `bcc` is required (validation chain below).
 
 Validation chain (D8, in order; each step a structured validation error,
 `success: false`, `validation: true`, `error` naming the path and the cause,
@@ -128,7 +130,8 @@ hidden one (§9); the design deliberately adds no second per-file number.
   spool root), mapped onto `_validation_error` (the wrapper's established
   pre-CLI refusal shape) rather than a raised exception.
 - `_attach_files_error`: the regular-file check (chain step 3), post-gate.
-- The send branch validates `to`/`subject` first (unchanged), then the body
+- The send branch validates the recipient lists first (shape and the
+  at-least-one-across-`to`/`cc`/`bcc` rule), then `subject`, then the body
   non-empty, then the attach chain in §3's order. The check keys on
   `"attach" in params` (presence-keyed): an absent key and `attach: []` are
   the two plain-send forms, and the empty list keeps the plain send's default

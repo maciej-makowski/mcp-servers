@@ -19,7 +19,7 @@ after the standing confirm gate.
 |---|---|---|
 | `drafts_list` | `mail drafts list [--sort time\|size] [--desc] [--limit N] [--page N]` | no |
 | `drafts_get` | `mail messages get -- REF` | no |
-| `drafts_create` | `mail drafts create --to TO... [--cc CC...] [--bcc BCC...] --subject SUBJECT --body -` | no |
+| `drafts_create` | `mail drafts create [--to TO...] [--cc CC...] [--bcc BCC...] --subject SUBJECT --body -` | no |
 | `reply_draft` | `mail messages reply --draft --body - [--to TO...] [--cc CC...] [--bcc BCC...] [--everyone] -- REF` | no |
 | `drafts_send` | `mail drafts send -- REF` | yes |
 
@@ -140,8 +140,9 @@ Validation chains (in order; each refusal is a structured validation error,
 4. `reply_draft`: the `id` check first, then `everyone`, when the key is
    present, must be a boolean: any non-boolean value refuses, falsy ones
    included, with no silent coercion (a non-boolean riding as off would be
-   indistinguishable from a caller error); then the body chain (the
-   parameter-shape-first order, parity with rule 3).
+   indistinguishable from a caller error); then the recipient lists (shape
+   and the at-least-one-across-`to`/`cc`/`bcc` rule, per §3); then the body
+   chain (the parameter-shape-first order, parity with rule 3).
 
 The body chain (drafts_create and reply_draft, in order):
 
@@ -200,9 +201,10 @@ The body chain (drafts_create and reply_draft, in order):
   chain's remaining syscalls (isfile, getsize, then open) inside a single
   MCP call, and the send spec discloses the same residual for its chain.
 - `drafts_create` emits no `--` (no positionals); `reply_draft` emits
-  `--draft --body -`, then `--everyone` when truthy, then `--`, then the
-  ref. The body always rides stdin (`--body -`, the runner's `stdin_text`),
-  never argv.
+  `--draft --body -`, then its format flags when a `format` is supplied, then
+  `--to`/`--cc`/`--bcc` for the recipient lists supplied, then `--everyone`
+  when truthy, then `--`, then the ref. The body always rides stdin
+  (`--body -`, the runner's `stdin_text`), never argv.
 
 ## 5. Envelope contract
 
