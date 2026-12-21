@@ -438,7 +438,8 @@ def test_proton_mail_schema_pr_b_actions_and_descriptions():
     assert "150" in props["refs"]["description"]
     assert "drafts_update" in props["to"]["description"]
     assert "clears it" in props["to"]["description"]
-    assert "gated send/move/label/unlabel/mark/trash/drafts_delete" in spec["description"]
+    assert "gated send/move/label/unlabel/mark/trash" in spec["description"]
+    assert "drafts_delete (ids in `refs`; no filter)" in spec["description"]
     assert "`drafts_get` before rewriting text you did not author" in spec["description"]
     assert "drafts_delete" in spec["description"]
 

@@ -46,8 +46,9 @@ At least one of `--to`, `--cc` and `--bcc` is required on a send; each is repeat
 - `proton/README.md`: the confirm-gating flow's send example gains `attach`,
   and the action-table paragraph gains one sentence on the attach contract.
 
-Registered tool count stays 4; the action enum is unchanged (`send` stays in
-`gated`).
+Registered tool count stays 4; in this increment the action enum is
+unchanged (`send` stays in `gated`); PR B later adds `drafts_update` to
+`reads` and `drafts_delete` to `gated` (see §8).
 
 ## 2. CLI contract (pinned: proton-cli v5.1.0, the deployed binary)
 

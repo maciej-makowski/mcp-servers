@@ -8,7 +8,10 @@ Gating rules (structural, enforced here):
   caller-named directory and touch no account state. The drafts actions
   drafts_list/drafts_get/drafts_create/reply_draft are in the same class:
   they touch only the Drafts folder (reversible, never delivered), so they
-  never carry --dry-run either; drafts_send is gated like send.
+  never carry --dry-run either. drafts_update is also ungated under D1's
+  trade-off (it rewrites the stored body in place, with no version to go back
+  to) and never carries --dry-run; drafts_send and drafts_delete are gated
+  like send.
 - Bulk filter actions: default --limit 150 unless all=True or an explicit
   limit is given; all=True additionally requires confirm=True to apply.
 - Dry-run argv check: if a gated call requested --dry-run but the argv the

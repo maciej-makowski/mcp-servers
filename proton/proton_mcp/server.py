@@ -42,8 +42,8 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "tool": tools.MAIL_TOOL,
         "description": (
             "Proton Mail via proton-cli: reads status/list/search/get, "
-            "gated send/move/label/unlabel/mark/trash/drafts_delete "
-            "(bulk-capable via filter). "
+            "gated send/move/label/unlabel/mark/trash (bulk-capable via "
+            "filter) and drafts_delete (ids in `refs`; no filter). "
             "Folder and label management: read mailboxes_list, gated "
             "mailbox_create/mailbox_update/mailbox_delete/mailbox_reorder "
             "(kind= folder|label; references resolve by id or name before the "

@@ -2,7 +2,7 @@
 
 A local, self-written **stdio MCP server** that wraps [`proton-cli`](https://github.com/roman-16/proton-cli) and exposes **Proton Mail, Calendar, Drive and Photos** to an MCP client (e.g. [Hermes Agent](https://hermes-agent.nousresearch.com/docs)) as four tools: `proton_mail`, `proton_calendar`, `proton_drive`, `proton_photos`.
 
-No third-party plugin: the wrapper is small, owned, and testable. Every mutating action is structurally gated behind an explicit `confirm` boolean that defaults to a CLI `--dry-run` — nothing can change without explicit approval. The server never sees or stores credentials; authentication lives entirely inside proton-cli's own interactive login.
+No third-party plugin: the wrapper is small, owned, and testable. Every mutating action outside the ungated drafts write class (`drafts_create`, `reply_draft`, `drafts_update`) is structurally gated behind an explicit `confirm` boolean that defaults to a CLI `--dry-run`; the gated actions cannot change anything without explicit approval. The server never sees or stores credentials; authentication lives entirely inside proton-cli's own interactive login.
 
 ## What it does
 

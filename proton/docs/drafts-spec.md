@@ -13,7 +13,10 @@ is stated here, and every claim maps to a named test in `proton/tests/`.
 
 Five new actions on the existing `proton_mail` tool, one action per CLI argv
 shape: the agent can write a message, review it as a draft, and send it only
-after the standing confirm gate.
+after the standing confirm gate. This section describes the drafts
+increment's surface; PR B adds `drafts_update` (ungated) and `drafts_delete`
+(gated), plus the `detach` and `permanent` params, per the edit/delete design
+(§8 notes the additions).
 
 | Action | CLI verb argv (the runner prepends the global region) | Gated |
 |---|---|---|
@@ -34,10 +37,12 @@ subject, body, and signature.
 
 Plus the changes that make the workflow correct end to end:
 
-- `proton_mcp/tools.py`: the five action branches, the shared ref check, the
-  body-chain helper, and `drafts_send` joining `GATED_ACTIONS` (§4, §5).
+- `proton_mcp/tools.py`: the five action branches (PR B adds the update and
+  delete branches), the shared ref check, the body-chain helper, and
+  `drafts_send` joining `GATED_ACTIONS` (§4, §5).
 - `proton_mcp/server.py`: the `proton_mail` schema derives the five actions
-  and the six new params from the tool layer's tables (§8).
+  and the six new params from the tool layer's tables (PR B adds two actions
+  and two params; §8).
 - `proton/README.md`: the action-table row and one workflow paragraph (§8).
 
 Registered tool count stays 4; the five ungated drafts actions live in the
