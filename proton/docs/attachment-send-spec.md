@@ -154,8 +154,9 @@ hidden one (§9); the design deliberately adds no second per-file number.
   next-token consumption. `send` takes no positionals, so no `--` separator.
 - An attach-carrying send runs with `timeout=300` through the existing `_run`
   seam (the download actions' budget); a plain send keeps the runner's 60 s
-  default. `drafts_create` and `reply_draft` follow the same rule: 300 s only
-  when the resolved attach path list is non-empty, otherwise the default.
+  default. `drafts_create`, `reply_draft` and `drafts_update` follow the same
+  rule: 300 s only when the resolved attach path list is non-empty, otherwise
+  the default (`detach` alone does not widen it).
 
 ## 5. Envelope contract
 
@@ -224,8 +225,8 @@ therefore no longer send-only.
 - `extra_params` gains `attach` (array of strings, description per §3); the
   `body` description gains "required"; no action enum change (`send` stays in
   `gated`).
-- The tool description names `send`, `drafts_create` and `reply_draft` for
-  the optional `attach` list of spool send-dir paths (staged 0644), total
+- The tool description names `send`, `drafts_create`, `reply_draft` and
+  `drafts_update` for the optional `attach` list of spool send-dir paths (staged 0644), total
   attachment bytes capped at 200 MiB, paths outside `/srv/mcp_files/send`
   refused.
 

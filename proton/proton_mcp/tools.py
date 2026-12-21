@@ -274,7 +274,8 @@ def _attach_paths(action: str, params: dict) -> tuple[list[str] | None, str | No
     Returns (resolved paths, error); absent or empty yields ([], None), so
     the caller can key the 300 s upload budget on a non-empty path list.
     Every refusal carries the action prefix so the wording is identical
-    across send, drafts_create and reply_draft.
+    across the four composing actions (send, drafts_create, reply_draft,
+    drafts_update).
     """
     if "attach" not in params:
         return [], None
