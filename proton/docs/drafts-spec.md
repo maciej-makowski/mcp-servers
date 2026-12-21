@@ -19,8 +19,8 @@ after the standing confirm gate.
 |---|---|---|
 | `drafts_list` | `mail drafts list [--sort time\|size] [--desc] [--limit N] [--page N]` | no |
 | `drafts_get` | `mail messages get -- REF` | no |
-| `drafts_create` | `mail drafts create [--to TO...] [--cc CC...] [--bcc BCC...] --subject SUBJECT --body -` | no |
-| `reply_draft` | `mail messages reply --draft --body - [--to TO...] [--cc CC...] [--bcc BCC...] [--everyone] -- REF` | no |
+| `drafts_create` | `mail drafts create [--to TO...] [--cc CC...] [--bcc BCC...] --subject SUBJECT --body - [--html] [--attach=<path>...]` | no |
+| `reply_draft` | `mail messages reply --draft --body - [--html\|--html=false] [--to TO...] [--cc CC...] [--bcc BCC...] [--attach=<path>...] [--everyone] -- REF` | no |
 | `drafts_send` | `mail drafts send -- REF` | yes |
 
 Rules the table follows: flags come first, then `--`, then positionals (the
@@ -112,6 +112,7 @@ claims here are checked against a checksum-verified v5.1.0 release binary's
 | `subject` | string, required | drafts_create | Subject line; present but may be empty (the CLI does not require one). |
 | `body` | string | drafts_create, reply_draft | Inline body text, piped over stdin as `--body -`. For reply_draft this is the new text placed above the quoted original. Exactly one of `body` and `body_path` must be present. |
 | `body_path` | string | drafts_create, reply_draft | A spool path under `/srv/mcp_files/send` whose contents become the body: the wrapper reads the file and pipes it over stdin. Gated and capped exactly like the attach paths (§4). |
+| `attach` | array of strings, optional | drafts_create, reply_draft, send | Spool paths to attach, forwarded as `--attach=<resolved path>` per file after the format flags (on `reply_draft` before `--everyone` and the `--` ref separator). Same shape, containment gate, regular-file check and 200 MiB per-call cap as `send` (the shared `_attach_paths` helper, PR C); absent or `[]` emits no flag. `attach` on any other action is refused before the CLI runs. |
 | `everyone` | boolean, optional | reply_draft | Reply-all: CC everyone who was on the parent minus your own address. Default off. |
 | `limit` | integer, optional | drafts_list | Passed to the CLI's `--limit` (default 25 when absent; 0 lists all). No wrapper rail: reads are not bulk actions. |
 | `sort` | string, optional | drafts_list | `time` or `size`. |
@@ -142,7 +143,17 @@ Validation chains (in order; each refusal is a structured validation error,
    included, with no silent coercion (a non-boolean riding as off would be
    indistinguishable from a caller error); then the recipient lists (shape
    only, per §3 — a reply derives its own recipients, so none is required);
-   then the body chain (the parameter-shape-first order, parity with rule 3).
+   then the body chain (the parameter-shape-first order, parity with rule 3);
+   then `attach` through the shared `_attach_paths` chain.
+
+`attach` on `drafts_create` and `reply_draft` shares `send`'s chain: shape
+(`_attach_shape_error`, `attach` must be a list of non-empty strings),
+containment (`_attach_gate`), regular file (`_attach_files_error`), then the
+total size across that call's paths against `MAX_ATTACH_TOTAL_BYTES`
+(209,715,200 bytes). Each refusal is prefixed with the action name. An absent
+key or `attach: []` is a plain call with no `--attach` flags and the runner's
+default timeout; a non-empty resolved list gives `drafts_create` and
+`reply_draft` the 300 s upload budget, matching `send`.
 
 The body chain (drafts_create and reply_draft, in order):
 
@@ -202,9 +213,11 @@ The body chain (drafts_create and reply_draft, in order):
   MCP call, and the send spec discloses the same residual for its chain.
 - `drafts_create` emits no `--` (no positionals); `reply_draft` emits
   `--draft --body -`, then its format flags when a `format` is supplied, then
-  `--to`/`--cc`/`--bcc` for the recipient lists supplied, then `--everyone`
-  when truthy, then `--`, then the ref. The body always rides stdin
-  (`--body -`, the runner's `stdin_text`), never argv.
+  `--to`/`--cc`/`--bcc` for the recipient lists supplied, then
+  `--attach=<resolved path>` per file, then `--everyone` when truthy, then
+  `--`, then the ref. `drafts_create` emits its `--attach=<resolved path>`
+  files after `--subject`/`--body -` and the format flags. The body always
+  rides stdin (`--body -`, the runner's `stdin_text`), never argv.
 
 ## 5. Envelope contract
 
@@ -248,14 +261,15 @@ envelope names exactly which stored draft will go out.
   download precedent).
 - The wrapper never emits, per action: on `drafts_send`, `--send-at`,
   `--expires`, `--eo-password-file`, `--eo-password-hint`; on `reply_draft`,
-  `--attach`, `--attach-inline`, `--eml`, `--from`,
+  `--attach-inline`, `--eml`, `--from`,
   `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO
-  flag; on `drafts_create`, `--attach`, `--attach-inline`, `--eml`,
+  flag; on `drafts_create`, `--attach-inline`, `--eml`,
   `--from`, `--no-signature`, `--request-receipt`. Each unwired flag needs
   its own pass; none blocks this one. An EO password would demand a prompt
-  the runner cannot answer; unwired regardless. (`--to`, `--cc` and `--bcc`
-  are wired on `drafts_create` and `reply_draft` when the caller supplies
-  them; the wrapper emits no recipient flag the caller did not ask for.)
+  the runner cannot answer; unwired regardless. (`--to`, `--cc`, `--bcc` and
+  `--attach` are wired on `drafts_create` and `reply_draft` when the caller
+  supplies them; the wrapper emits no recipient or attachment flag the caller
+  did not ask for.)
 - Conversation-level reply (`mail conversations reply --draft`),
   `drafts update` (the partial-overlay editor), and a wrapper `drafts_delete`
   action stay out of scope. Draft cleanup is operator-side: the CLI's drafts
@@ -265,12 +279,13 @@ envelope names exactly which stored draft will go out.
 
 ## 7. Timeouts
 
-All five actions keep the runner's 60 s default (no timeout kwarg). The
-300 s budgets bind to work that moves bytes (uploads in the send actions,
-downloads in the download actions); a draft create or reply is one parent
-read plus one create POST, and `drafts_send` is one delivery POST.
-Attach-carrying replies (future) would take the 300 s budget with their
-attachments.
+`drafts_list`, `drafts_get`, `drafts_send`, and `drafts_create`/`reply_draft`
+without attachments keep the runner's 60 s default (no timeout kwarg). The
+300 s budgets bind to work that moves bytes (uploads in the composing
+actions, downloads in the download actions): a non-empty resolved `attach`
+list gives `drafts_create` and `reply_draft` the 300 s budget, while an
+absent or empty `attach` list keeps the default. `drafts_send` is one
+delivery POST and keeps the default.
 
 ## 8. Schema changes (`proton_mcp/server.py`) and README
 
@@ -364,6 +379,13 @@ The enum-mirror test's expected set grows accordingly, and the shipped
 exact-enum assertion in `test_proton_mail_schema_send_attach_param` grows
 with it (forced by its own exact-set pin).
 
+**Attachments parity (PR C)** adds tests 26-31 in `proton/tests/test_tools.py`:
+`test_drafts_create_attach_argv`, `test_reply_draft_attach_argv`,
+`test_composing_attach_validation_shared`, `test_attach_timeout_only_when_paths`,
+`test_empty_attach_list_is_plain` and `test_attach_scope_refused`. Their
+`drafts_update` and `detach` halves belong to PR B alongside those actions
+and land with it.
+
 ## 11. Rollout and open items
 
 - Deploy needs the image rebuild + container recreation (the image changes,
@@ -395,7 +417,7 @@ with it (forced by its own exact-set pin).
   the runner (structured unknown-exit failures with the CLI's text in
   `raw`).
 - Out of scope (future increments, flag sets verified present):
-  `--attach`/`--attach-inline` on create and reply, `--eml`,
+  `--attach-inline` on create and reply, `--eml`,
   `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, the delivery
   flags (`--send-at`, `--expires`, EO passwords), conversation-level reply,
   `mail drafts update`, and a wrapper `drafts_delete` action.
