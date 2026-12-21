@@ -2405,6 +2405,174 @@ def test_body_and_everyone_shape_refusals(rec, spool, action):
             assert rec["argv"] == [], bad
 
 
+# --- attachments parity (design §9 tests 26-31; PR C scope) ------------------------
+
+
+def test_drafts_create_attach_argv(rec, spool):
+    """Design test 26: one `--attach=<resolved path>` per path after the
+    format flags; absent and `attach: []` emit none."""
+    a = _staged(spool, "a.pdf")
+    b = _staged(spool, "b.txt")
+    rec["proc"] = proc_json(_created_payload())
+    tools.MAIL_TOOL.dispatch(
+        "drafts_create",
+        {
+            "to": "x@y.z",
+            "subject": "Hi",
+            "body": "b",
+            "format": "html",
+            "attach": [str(a), str(b)],
+        },
+    )
+    assert tail_without_globals(rec["argv"]) == [
+        "mail", "drafts", "create", "--to", "x@y.z", "--subject", "Hi",
+        "--body", "-", "--html",
+        f"--attach={a.resolve()}", f"--attach={b.resolve()}",
+    ]
+
+    for attach in (None, []):
+        params = {"to": "x@y.z", "subject": "Hi", "body": "b"}
+        if attach is not None:
+            params["attach"] = attach
+        rec["proc"] = proc_json(_created_payload())
+        tools.MAIL_TOOL.dispatch("drafts_create", params)
+        args = tail_without_globals(rec["argv"])
+        assert not [x for x in args if x.startswith("--attach")], attach
+
+
+def test_reply_draft_attach_argv(rec, spool):
+    """Design test 27: `mail messages reply --draft ... --attach=<path> ...
+    -- REF`, flags before the separator and attach after the format flags,
+    before --everyone."""
+    f = _staged(spool, "reply.pdf")
+    rec["proc"] = proc_json(_saved_payload())
+    tools.MAIL_TOOL.dispatch(
+        "reply_draft",
+        {
+            "id": "m9",
+            "body": "t",
+            "format": "html",
+            "attach": [str(f)],
+            "everyone": True,
+        },
+    )
+    args = tail_without_globals(rec["argv"])
+    assert args == [
+        "mail", "messages", "reply", "--draft", "--body", "-", "--html",
+        f"--attach={f.resolve()}", "--everyone", "--", "m9",
+    ]
+    assert args.index(f"--attach={f.resolve()}") < args.index("--everyone")
+    assert args.index("--attach=" + str(f.resolve())) < args.index("--")
+
+
+def test_composing_attach_validation_shared(rec, spool, tmp_path, monkeypatch):
+    """Design test 28: shape, gate, missing file and over-cap refusals on
+    drafts_create and reply_draft, CLI not run (the shared helper keeps the
+    refusals identical across composing actions)."""
+    monkeypatch.setattr(tools, "MAX_ATTACH_TOTAL_BYTES", 10)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "f.txt"
+    outside_file.write_text("x")
+    over = _staged(spool, "over.bin", 11)
+    good = _staged(spool, "good.bin", 4)
+
+    cases = [
+        ("shape", str(good), "'attach' must be a list"),
+        ("gate", [str(outside_file)], "must live under"),
+        ("missing", [str(spool / "missing.pdf")], "local file not found"),
+        ("cap", [str(over)], "11 bytes exceeds the 10-byte cap"),
+    ]
+    for action in ("drafts_create", "reply_draft"):
+        base = (
+            {"to": "x@y.z", "subject": "Hi", "body": "b"}
+            if action == "drafts_create"
+            else {"id": "m9", "body": "t"}
+        )
+        for label, attach, needle in cases:
+            rec["argv"] = []
+            r = tools.MAIL_TOOL.dispatch(action, dict(base, attach=attach))
+            assert r["success"] is False, (action, label)
+            assert r["validation"] is True, (action, label)
+            assert needle in r["error"], (action, label, r["error"])
+            assert r["error"].startswith(f"{action}:"), (action, label, r["error"])
+            assert r["exit_code"] is None and r["auth_required"] is False, (action, label)
+            assert rec["argv"] == [], (action, label)
+
+
+def test_attach_timeout_only_when_paths(rec, spool, monkeypatch):
+    """Design test 29 (PR C scope): a non-empty attach gives 300 s on send,
+    drafts_create and reply_draft; absent or `attach: []` keeps the default.
+    The drafts_update member and the detach-alone case land with PR B."""
+    seen: list = []
+    _spy_on_runner(monkeypatch, seen)
+    f = _staged(spool, "big.bin")
+    bases = {
+        "send": (
+            {"to": "x@y.z", "subject": "Hi", "body": "b"},
+            _sent_payload(),
+            True,
+        ),
+        "drafts_create": (
+            {"to": "x@y.z", "subject": "Hi", "body": "b"},
+            _created_payload(),
+            None,
+        ),
+        "reply_draft": (
+            {"id": "m9", "body": "t"},
+            _saved_payload(),
+            None,
+        ),
+    }
+    for action, (base, payload, confirm) in bases.items():
+        for attach, expected in (([str(f)], 300), (None, None), ([], None)):
+            params = dict(base)
+            if attach is not None:
+                params["attach"] = attach
+            rec["proc"] = proc_json(payload)
+            rec["timeout"] = None
+            tools.MAIL_TOOL.dispatch(action, params, confirm=confirm)
+            assert seen[-1] == expected, (action, attach)
+            assert rec["timeout"] == (300 if expected == 300 else 60), (action, attach)
+
+
+def test_empty_attach_list_is_plain(rec, spool):
+    """Design test 30 (PR C scope): `attach: []` emits no `--attach` on the
+    three composing actions. The drafts_update half counts as no field under
+    rule 4 and lands with PR B."""
+    cases = [
+        ("send", {"to": "x@y.z", "subject": "Hi", "body": "b"}, _sent_payload(), True),
+        ("drafts_create", {"to": "x@y.z", "subject": "Hi", "body": "b"}, _created_payload(), None),
+        ("reply_draft", {"id": "m9", "body": "t"}, _saved_payload(), None),
+    ]
+    for action, base, payload, confirm in cases:
+        rec["proc"] = proc_json(payload)
+        r = tools.MAIL_TOOL.dispatch(action, dict(base, attach=[]), confirm=confirm)
+        assert r["success"] is True, (action, r)
+        args = tail_without_globals(rec["argv"])
+        assert not [a for a in args if a.startswith("--attach")], (action, args)
+
+
+def test_attach_scope_refused(rec):
+    """Design test 31 (PR C scope): `attach` on drafts_delete, trash and
+    drafts_get refuses before argv. The `detach` on send refusal belongs to
+    PR B's cross-action clause and lands with it."""
+    cases = [
+        ("drafts_delete", {"refs": ["d1"], "attach": ["/srv/mcp_files/send/x"]}),
+        ("trash", {"refs": ["m1"], "attach": ["/srv/mcp_files/send/x"]}),
+        ("drafts_get", {"id": "d1", "attach": ["/srv/mcp_files/send/x"]}),
+    ]
+    for action, params in cases:
+        for confirm in (None, True):
+            rec["argv"] = []
+            r = tools.MAIL_TOOL.dispatch(action, params, confirm=confirm)
+            refusal = r if r.get("validation") else r.get("preview", r)
+            assert r["success"] is False, (action, confirm)
+            assert refusal["validation"] is True, (action, confirm, r)
+            assert "attach" in refusal["error"], (action, r["error"])
+            assert rec["argv"] == [], (action, confirm)
+
+
 # --- folder management: mail folders/labels and drive folders -----------------
 #
 # Reference resolution costs one list read before the mutation, so these cases

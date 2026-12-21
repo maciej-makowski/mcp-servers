@@ -15,6 +15,12 @@ One gated action widened, nothing added to the action enum: `send` gains an
 optional `attach` parameter (a list of spool paths), so one call sends a body
 plus attachments. No separate draft action, no `send_with_attachments` action.
 
+**Attachment parity (PR C):** `attach` is no longer send-only. The same
+shared validation helper and `--attach=<resolved path>` forwarding now serve
+`drafts_create` and `reply_draft` too (see §3, §4 and §7 below), and a
+non-empty attach list gives all three composing actions the 300 s upload
+budget. `attach` on any other action is refused by the tool layer.
+
 Plus the change that makes the branch usable at all: the shipped send argv
 carried no `--body` flag, and the CLI reads stdin only when the `--body` value
 is exactly `-`, so every send through the MCP exited 1 with "A body is
@@ -81,7 +87,7 @@ v5.1.0 → upstream main, the compose path is byte-identical (no drift to fold).
 
 | Param | Type | Actions | Meaning |
 |---|---|---|---|
-| `attach` | array of strings, optional | send | Spool paths to attach. Every path must resolve under `/srv/mcp_files/send` and exist as a regular file; the total size across one call is capped at 209,715,200 bytes (200 MiB). The sent attachment is named after the staged file's basename; the MIME type follows the extension. Absent or an explicit empty list: a plain send. Any present non-list value (a stringified path, a boolean, a number) is a shape refusal, never a plain send. |
+| `attach` | array of strings, optional | send, drafts_create, reply_draft | Spool paths to attach. Every path must resolve under `/srv/mcp_files/send` and exist as a regular file; the total size across one call is capped at 209,715,200 bytes (200 MiB). The attachment is named after the staged file's basename; the MIME type follows the extension. Absent or an explicit empty list adds no attachments, for a plain send, draft create or reply. Any present non-list value (a stringified path, a boolean, a number) is a shape refusal, never treated as no attachments. |
 | `body` | string, required | send | Existing key; the description gains "required". Validated non-empty at the wrapper (§1). |
 
 `subject` keeps its existing shape and validation; `to` was widened by the recipients-parity change to a string or an array of strings, and `cc`/`bcc` are arrays; at least one of `to`, `cc` and `bcc` is required (the send branch validates recipients first; section 4).
@@ -91,8 +97,8 @@ Validation chain (D8, in order; each step a structured validation error,
 `exit_code: null`; the CLI never runs):
 
 1. **Shape:** `attach` is a list, every item a non-empty string. The check
-   keys on the key's presence: an absent key or an explicit empty list is a
-   plain send; a present non-list value refuses.
+   keys on the key's presence: an absent key or an explicit empty list adds
+   no attachments; a present non-list value refuses.
 2. **Containment:** each path resolves; resolution itself failing (NUL bytes
    and other invalid encodings) refuses with an invalid-path wording; a
    resolved path outside `ATTACH_SPOOL_ROOT` is refused. A symlink inside the
@@ -134,15 +140,20 @@ hidden one (§9); the design deliberately adds no second per-file number.
   at-least-one-across-`to`/`cc`/`bcc` rule), then `subject`, then the body
   non-empty, then the attach chain in §3's order. The check keys on
   `"attach" in params` (presence-keyed): an absent key and `attach: []` are
-  the two plain-send forms, and the empty list keeps the plain send's default
-  timeout; the 300 s budget binds to `paths`, not to the branch.
+  the two no-attachment forms, and the empty list keeps the runner's default
+  timeout; the 300 s budget binds to `paths`, not to the branch. The same
+  chain is extracted into `_attach_paths(action, params)` and shared with
+  `drafts_create` and `reply_draft` (PR C), so the shape, gate, regular-file,
+  cap and vanished refusals are identical across the three composing actions
+  and each carries the action prefix.
 - The body always rides stdin (`--body -`, the runner's `stdin_text`); attach
   values use the equals form (`--attach=<resolved absolute path>`), which
   binds each value at the token level instead of depending on pflag's
   next-token consumption. `send` takes no positionals, so no `--` separator.
 - An attach-carrying send runs with `timeout=300` through the existing `_run`
   seam (the download actions' budget); a plain send keeps the runner's 60 s
-  default.
+  default. `drafts_create` and `reply_draft` follow the same rule: 300 s only
+  when the resolved attach path list is non-empty, otherwise the default.
 
 ## 5. Envelope contract
 
@@ -194,12 +205,14 @@ key. A validation failure returns the validation error directly on
   CLI's open is a residual the spool convention (agents write send/,
   containers read) keeps in the staging agent's own hands.
 
-## 7. Timeout seam (unchanged machinery, one new caller)
+## 7. Timeout seam (unchanged machinery, three composing callers)
 
 `_BaseTool._run`'s optional `timeout` kwarg (shipped with the download
-actions) is reused: the send branch passes `timeout=300` only when resolved
-attachment paths exist, and `timeout=None` otherwise, so the runner's 60 s
-default stays intact for plain sends and every existing caller.
+actions) is reused: `send`, `drafts_create` and `reply_draft` pass
+`timeout=300` only when resolved attachment paths exist, and `timeout=None`
+otherwise, so the runner's 60 s default stays intact for plain sends, plain
+draft creates/replies and every existing caller. The 300 s upload budget is
+therefore no longer send-only.
 
 ## 8. Schema changes (`proton_mcp/server.py`) and README
 
@@ -208,9 +221,10 @@ default stays intact for plain sends and every existing caller.
 - `extra_params` gains `attach` (array of strings, description per §3); the
   `body` description gains "required"; no action enum change (`send` stays in
   `gated`).
-- The tool description gains one sentence: send accepts an optional `attach`
-  list of spool send-dir paths (staged 0644), total attachment bytes capped
-  at 200 MiB, paths outside `/srv/mcp_files/send` refused.
+- The tool description names `send`, `drafts_create` and `reply_draft` for
+  the optional `attach` list of spool send-dir paths (staged 0644), total
+  attachment bytes capped at 200 MiB, paths outside `/srv/mcp_files/send`
+  refused.
 
 `proton/README.md`: the confirm-gating flow's send example gains
 `"attach": ["/srv/mcp_files/send/report.pdf"]`, and the action-table

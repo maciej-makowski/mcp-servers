@@ -80,6 +80,7 @@ __all__ = [
     "_attach_shape_error",
     "_attach_gate",
     "_attach_files_error",
+    "_attach_paths",
     "_drafts_ref_error",
     "_drafts_body_chain",
     "_BaseTool",
@@ -220,8 +221,8 @@ def _attach_shape_error(attach) -> str | None:
     """Shape check at the boundary (the _refs_error lesson applied at send):
     'attach' must be a list whose items are all non-empty strings. Booleans
     and integers are refused, never stringified; a present non-list value
-    (a stringified path, a boolean, a number) is a shape refusal, never a
-    plain send."""
+    (a stringified path, a boolean, a number) is a shape refusal, never
+    treated as no attachments."""
     if not isinstance(attach, list):
         return f"'attach' must be a list of spool paths, got {type(attach).__name__}"
     bad = [a for a in attach if not isinstance(a, str) or not a]
@@ -263,6 +264,39 @@ def _attach_files_error(paths: list[str]) -> str | None:
                 return f"not a regular file: {p}"
             return f"local file not found: {p}"
     return None
+
+
+def _attach_paths(action: str, params: dict) -> tuple[list[str] | None, str | None]:
+    """The shared attach chain for the composing actions (design §8 item 18).
+
+    Shape (presence-keyed: an absent key or an explicit empty list is plain),
+    containment gate, regular-file check, then the per-call total-size cap.
+    Returns (resolved paths, error); absent or empty yields ([], None), so
+    the caller can key the 300 s upload budget on a non-empty path list.
+    Every refusal carries the action prefix so the wording is identical
+    across send, drafts_create and reply_draft.
+    """
+    if "attach" not in params:
+        return [], None
+    err = _attach_shape_error(params["attach"])
+    if err:
+        return None, f"{action}: {err}"
+    paths, err = _attach_gate(params["attach"])
+    if err:
+        return None, f"{action}: {err}"
+    err = _attach_files_error(paths)
+    if err:
+        return None, f"{action}: {err}"
+    try:
+        total = sum(os.path.getsize(p) for p in paths)
+    except OSError as exc:  # vanished between isfile and stat
+        return None, f"{action}: attachment vanished during validation: {exc}"
+    if total > MAX_ATTACH_TOTAL_BYTES:  # D3: 209_715_200
+        return None, (
+            f"{action}: attachments total {total} bytes exceeds the "
+            f"{MAX_ATTACH_TOTAL_BYTES}-byte cap"
+        )
+    return paths, None
 
 
 # --- drafts actions: the shared ref check and the body chain (D8 order) ------
@@ -441,12 +475,21 @@ def _recipient_flags(lists: dict[str, list[str]]) -> list[str]:
 # refusal.
 
 
-def _cross_action_param_error(action: str, params: dict) -> str | None:
-    """Refuse a parameter the target action cannot honour; None for now.
+ATTACH_ACTIONS = frozenset({"send", "drafts_create", "reply_draft"})
 
-    The clauses arrive with the actions that consume them: `attach` in PR C,
-    `permanent`/`detach`/`drafts_delete`'s `filter` refusal in PR B.
+
+def _cross_action_param_error(action: str, params: dict) -> str | None:
+    """Refuse a parameter the target action cannot honour.
+
+    Per-parameter clauses with explicit allowed sets. PR C lands the `attach`
+    clause; PR B adds `permanent`, `detach` (including the `attach` clause's
+    `drafts_update` member) and the `drafts_delete` filter refusal.
     """
+    if "attach" in params and action not in ATTACH_ACTIONS:
+        return (
+            f"{action}: 'attach' does not apply to this action; attach is "
+            "accepted on send, drafts_create and reply_draft"
+        )
     return None
 
 
@@ -859,11 +902,19 @@ class MailTool(_BaseTool):
             stdin_text, err = _drafts_body_chain(action, params)
             if err:
                 return self._validation_error(err)
+            paths, err = _attach_paths(action, params)
+            if err:
+                return self._validation_error(err)
             args = ["mail", "drafts", "create"]
             args += _recipient_flags(lists)
             args += ["--subject", str(subject), "--body", "-"]
             args += self._format_flags(action, params)
-            return self._run(args, stdin_text=stdin_text)
+            args += [f"--attach={p}" for p in paths]
+            return self._run(
+                args,
+                stdin_text=stdin_text,
+                timeout=300 if paths else None,
+            )
         if action == "reply_draft":
             # Message-level reply saved as a draft: the id check first, then
             # the everyone shape, then the recipient shape, then the body
@@ -884,15 +935,23 @@ class MailTool(_BaseTool):
             stdin_text, err = _drafts_body_chain(action, params)
             if err:
                 return self._validation_error(err)
+            paths, err = _attach_paths(action, params)
+            if err:
+                return self._validation_error(err)
             args = ["mail", "messages", "reply", "--draft", "--body", "-"]
             args += self._format_flags(action, params)
             args += _recipient_flags(lists)
+            args += [f"--attach={p}" for p in paths]
             if params.get("everyone"):
                 args.append("--everyone")
             # The ref comes last: flags first, then `--`, then positionals.
             args.append("--")
             args.append(params["id"])
-            return self._run(args, stdin_text=stdin_text)
+            return self._run(
+                args,
+                stdin_text=stdin_text,
+                timeout=300 if paths else None,
+            )
         raise ValueError(f"unknown read action {action!r} for mail")
 
     # -- mail folders and labels (design §3.1-§3.4) --------------------------
@@ -1244,33 +1303,10 @@ class MailTool(_BaseTool):
                 return self._validation_error(
                     "send requires a non-empty 'body' (piped over stdin)"
                 )
-            timeout = None
-            paths: list[str] = []
-            if "attach" in params:
-                # Presence-keyed: only the key's presence widens the send, so
-                # falsy junk cannot degrade to a plain send; absent key and an
-                # explicit empty list are the two plain-send forms.
-                err = _attach_shape_error(params["attach"])
-                if err:
-                    return self._validation_error(f"send: {err}")
-                paths, err = _attach_gate(params["attach"])  # resolve + contain (D2)
-                if err:
-                    return self._validation_error(f"send: {err}")
-                err = _attach_files_error(paths)  # regular files, post-gate (D8)
-                if err:
-                    return self._validation_error(f"send: {err}")
-                try:
-                    total = sum(os.path.getsize(p) for p in paths)
-                except OSError as exc:  # vanished between isfile and stat
-                    return self._validation_error(
-                        f"send: attachment vanished during validation: {exc}"
-                    )
-                if total > MAX_ATTACH_TOTAL_BYTES:  # D3: 209_715_200
-                    return self._validation_error(
-                        f"send: attachments total {total} bytes exceeds the "
-                        f"{MAX_ATTACH_TOTAL_BYTES}-byte cap"
-                    )
-                timeout = 300 if paths else None  # D6 (an empty list is a plain send)
+            paths, err = _attach_paths(action, params)
+            if err:
+                return self._validation_error(err)
+            timeout = 300 if paths else None  # an empty list adds no attachments
             args = ["mail", "messages", "send"]
             args += _recipient_flags(lists)
             args += ["--subject", str(subject), "--body", "-"]
