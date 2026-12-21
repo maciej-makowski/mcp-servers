@@ -96,8 +96,9 @@ delivery still passes the confirm gate.
   gate is the operative gate for `drafts_send`.
 
 **Pin discipline:** any proton-cli upgrade re-verifies the five wired verbs
-(`mail drafts list/create/send`, `mail messages reply`, `mail messages get`)
-against the new release's `--help` before the wrapper image ships it. All
+(`mail drafts list/create/update/delete/send`, `mail messages reply`,
+`mail messages get`) against the new release's `--help` before the wrapper
+image ships it. All
 claims here are checked against a checksum-verified v5.1.0 release binary's
 `--help` captures.
 
@@ -112,12 +113,16 @@ claims here are checked against a checksum-verified v5.1.0 release binary's
 | `subject` | string, required | drafts_create | Subject line; present but may be empty (the CLI does not require one). |
 | `body` | string | drafts_create, reply_draft | Inline body text, piped over stdin as `--body -`. For reply_draft this is the new text placed above the quoted original. Exactly one of `body` and `body_path` must be present. |
 | `body_path` | string | drafts_create, reply_draft | A spool path under `/srv/mcp_files/send` whose contents become the body: the wrapper reads the file and pipes it over stdin. Gated and capped exactly like the attach paths (§4). |
-| `attach` | array of strings, optional | drafts_create, reply_draft, send | Spool paths to attach, forwarded as `--attach=<resolved path>` per file after the format flags (on `reply_draft` before `--everyone` and the `--` ref separator). Same shape, containment gate, regular-file check and 200 MiB per-call cap as `send` (the shared `_attach_paths` helper, PR C); absent or `[]` emits no flag. `attach` on any other action is refused before the CLI runs. |
+| `attach` | array of strings, optional | send, drafts_create, reply_draft, drafts_update | Spool paths to attach, forwarded as `--attach=<resolved path>` per file (on `send`/`drafts_create`/`reply_draft` after the format flags, on `reply_draft` before `--everyone` and the `--` ref separator; on `drafts_update` after the recipient flags and before `--detach`). Same shape, containment gate, regular-file check and 200 MiB per-call cap as `send` (the shared `_attach_paths` helper, PR C, reused by `drafts_update` in PR B); absent or `[]` emits no flag. `attach` is accepted on those four composing actions and refused on any other action before the CLI runs. |
 | `everyone` | boolean, optional | reply_draft | Reply-all: CC everyone who was on the parent minus your own address. Default off. |
 | `limit` | integer, optional | drafts_list | Passed to the CLI's `--limit` (default 25 when absent; 0 lists all). No wrapper rail: reads are not bulk actions. |
 | `sort` | string, optional | drafts_list | `time` or `size`. |
 | `desc` | boolean, optional | drafts_list | Reverse the order. |
 | `page` | integer, optional | drafts_list | Page number, from zero. |
+
+Scope note: this table lists the actions and keys of the drafts increment;
+the parameters and validation added for editing and deletion are specified in
+the drafts edit/delete design (see §5).
 
 Validation chains (in order; each refusal is a structured validation error,
 `success: false`, `validation: true`, `error` naming the cause,
@@ -146,14 +151,15 @@ Validation chains (in order; each refusal is a structured validation error,
    then the body chain (the parameter-shape-first order, parity with rule 3);
    then `attach` through the shared `_attach_paths` chain.
 
-`attach` on `drafts_create` and `reply_draft` shares `send`'s chain: shape
-(`_attach_shape_error`, `attach` must be a list of non-empty strings),
-containment (`_attach_gate`), regular file (`_attach_files_error`), then the
-total size across that call's paths against `MAX_ATTACH_TOTAL_BYTES`
-(209,715,200 bytes). Each refusal is prefixed with the action name. An absent
-key or `attach: []` is a plain call with no `--attach` flags and the runner's
-default timeout; a non-empty resolved list gives `drafts_create` and
-`reply_draft` the 300 s upload budget, matching `send`.
+`attach` on `drafts_create`, `reply_draft` and `drafts_update` shares
+`send`'s chain: shape (`_attach_shape_error`, `attach` must be a list of
+non-empty strings), containment (`_attach_gate`), regular file
+(`_attach_files_error`), then the total size across that call's paths against
+`MAX_ATTACH_TOTAL_BYTES` (209,715,200 bytes). Each refusal is prefixed with
+the action name. An absent key or `attach: []` is a plain call with no
+`--attach` flags and the runner's default timeout; a non-empty resolved list
+gives `drafts_create`, `reply_draft` and `drafts_update` the 300 s upload
+budget, matching `send` (`detach` alone does not widen it).
 
 The body chain (drafts_create and reply_draft, in order):
 
@@ -180,10 +186,10 @@ The body chain (drafts_create and reply_draft, in order):
 
 ## 4. Body mechanics (`proton_mcp/tools.py`)
 
-- `_drafts_ref_error`: the shared id check for the three ref-taking
-  actions.
+- `_drafts_ref_error`: the shared id check for the four ref-taking
+  actions (drafts_get, reply_draft, drafts_send, drafts_update).
 - `_drafts_body_chain`: the body chain of §3, returning `(stdin_text,
-  error)`; the two composing branches call it after their own shape checks
+  error)`; the three composing branches call it after their own shape checks
   and wrap any error in `_validation_error`.
 - The spool form goes through the shipped `_attach_gate` unchanged: both
   sides resolve, anything not equal to or under `ATTACH_SPOOL_ROOT`
@@ -267,13 +273,13 @@ envelope names exactly which stored draft will go out.
   `--expires`, `--eo-password-file`, `--eo-password-hint`; on `reply_draft`,
   `--attach-inline`, `--eml`, `--from`,
   `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO
-  flag; on `drafts_create`, `--attach-inline`, `--eml`,
+  flag; on `drafts_create` and `drafts_update`, `--attach-inline`, `--eml`,
   `--from`, `--no-signature`, `--request-receipt`. Each unwired flag needs
   its own pass; none blocks this one. An EO password would demand a prompt
   the runner cannot answer; unwired regardless. (`--to`, `--cc`, `--bcc` and
-  `--attach` are wired on `drafts_create` and `reply_draft` when the caller
-  supplies them; the wrapper emits no recipient or attachment flag the caller
-  did not ask for.)
+  `--attach` are wired on `drafts_create`, `reply_draft` and `drafts_update`
+  when the caller supplies them; the wrapper emits no recipient or
+  attachment flag the caller did not ask for.)
 - Conversation-level reply (`mail conversations reply --draft`) stays out of
   scope. Draft editing (`drafts_update`, ungated) and deletion
   (`drafts_delete`, gated, Trash by default with an explicit `permanent: true`
@@ -284,11 +290,12 @@ envelope names exactly which stored draft will go out.
 ## 7. Timeouts
 
 `drafts_list`, `drafts_get`, `drafts_send`, and `drafts_create`/`reply_draft`
-without attachments keep the runner's 60 s default (no timeout kwarg). The
-300 s budgets bind to work that moves bytes (uploads in the composing
-actions, downloads in the download actions): a non-empty resolved `attach`
-list gives `drafts_create` and `reply_draft` the 300 s budget, while an
-absent or empty `attach` list keeps the default. `drafts_send` is one
+without attachments keep the runner's 60 s default (no timeout kwarg); so does `drafts_update`
+without a non-empty `attach` list. The 300 s budgets bind to work that moves
+bytes (uploads in the composing actions, downloads in the download actions):
+a non-empty resolved `attach` list gives `drafts_create`, `reply_draft` and
+`drafts_update` the 300 s budget, while an absent or empty `attach` list
+keeps the default (`detach` alone does not widen it). `drafts_send` is one
 delivery POST and keeps the default.
 
 ## 8. Schema changes (`proton_mcp/server.py`) and README
@@ -296,8 +303,9 @@ delivery POST and keeps the default.
 `TOOL_SPECS["proton_mail"]`:
 
 - `reads` grows to include `drafts_list`, `drafts_get`, `drafts_create`,
-  `reply_draft`; `gated` gains `drafts_send` (derived from
-  `GATED_ACTIONS`, no separate edit).
+  `reply_draft` and (with PR B) `drafts_update`; `gated` gains `drafts_send`
+  (derived from `GATED_ACTIONS`, no separate edit) and, with PR B,
+  `drafts_delete`.
 - `extra_params` gains `body_path` (string), `everyone` (boolean), `sort`
   (string), `desc` (boolean), `page` (integer), `limit` (integer); the `id`
   description widens to "Message, conversation or draft reference (get,
