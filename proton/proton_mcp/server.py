@@ -219,7 +219,9 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                     "the wrapper reads the file and pipes it over stdin, under "
                     "the same containment gate and 200 MiB cap as the attach "
                     "list. Exactly one of `body` and `body_path` must be "
-                    "present"
+                    "present on drafts_create and reply_draft; on drafts_update "
+                    "both are optional (omitting both leaves the stored body "
+                    "untouched)"
                 ),
             },
             "everyone": {
