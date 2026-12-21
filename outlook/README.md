@@ -29,7 +29,7 @@ tool set follows the same module layout as the existing task tools.
 |---|---|
 | Mail | `mail_list`, `mail_search`, `mail_read`, `mail_send` |
 | Calendar | `calendar_list`, `calendar_list_events`, `calendar_create_event`, `calendar_delete_event` |
-| To-Do tasks | `tasks_list_lists`, `tasks_list`, `tasks_create`, `tasks_update`, `tasks_delete` |
+| To-Do tasks | `tasks_list_lists`, `tasks_list_create`, `tasks_list`, `tasks_create`, `tasks_update`, `tasks_delete` |
 | To-Do checklist (subtasks) | `tasks_checklist_list`, `tasks_checklist_add`, `tasks_checklist_update`, `tasks_checklist_delete` |
 | OneDrive | `onedrive_upload` |
 
