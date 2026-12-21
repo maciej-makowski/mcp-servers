@@ -2182,10 +2182,11 @@ def test_reply_draft_forbidden_flags_sweep(rec, spool):
 
 
 def test_drafts_create_forbidden_flags_sweep(rec, spool):
-    """Test 16: for calls that supply no recipients, no drafts_create argv
-    carries --cc or --bcc, and none carries --attach, --attach-inline, --eml,
-    --from, --no-signature or --request-receipt (D7); none of these cases asks
-    for a format, so --html must be absent too."""
+    """Test 16: for calls supplying a bare `to`, no `cc`/`bcc` and no format,
+    no drafts_create argv carries --cc or --bcc (wired by the recipients-parity
+    change, absent here because no case supplies them), and none carries
+    --attach, --attach-inline, --html, --eml, --from, --no-signature or
+    --request-receipt (D7)."""
     rec["proc"] = proc_json(_created_payload())
     forbidden = [
         "--cc", "--bcc", "--attach", "--attach-inline", "--html", "--eml",

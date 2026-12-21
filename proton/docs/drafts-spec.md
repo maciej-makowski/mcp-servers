@@ -250,7 +250,7 @@ envelope names exactly which stored draft will go out.
   `--expires`, `--eo-password-file`, `--eo-password-hint`; on `reply_draft`,
   `--attach`, `--attach-inline`, `--eml`, `--from`,
   `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO
-  flag; on `drafts_create`, `--attach`, `--attach-inline`, `--html`, `--eml`,
+  flag; on `drafts_create`, `--attach`, `--attach-inline`, `--eml`,
   `--from`, `--no-signature`, `--request-receipt`. Each unwired flag needs
   its own pass; none blocks this one. An EO password would demand a prompt
   the runner cannot answer; unwired regardless. (`--to`, `--cc` and `--bcc`
@@ -351,7 +351,7 @@ The spool fixture repoints the gate root at a tmp dir, so no test touches
 | 13 | `test_drafts_send_argv` | exact `mail drafts send -- <id>` |
 | 14 | `test_drafts_send_forbidden_flags_sweep` | no argv carries `--send-at`, `--expires`, `--eo-password-file`, or `--eo-password-hint` |
 | 15 | `test_reply_draft_forbidden_flags_sweep` | for calls supplying no recipients and no format: no argv carries `--to`, `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, or any delivery or EO flag; `--draft` always present |
-| 16 | `test_drafts_create_forbidden_flags_sweep` | for calls supplying no recipients: no argv carries `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, or `--request-receipt` |
+| 16 | `test_drafts_create_forbidden_flags_sweep` | for calls supplying a bare `to`, no `cc`/`bcc` and no format: no argv carries `--cc`, `--bcc`, `--attach`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, or `--request-receipt` |
 | 17 | `test_ungated_drafts_never_dry_run_sweep` | no argv for the four ungated actions carries `--dry-run` in any case |
 | 18 | `test_drafts_envelope_passthrough` | the runner's `data` reaches the envelope unchanged for create, reply, send, list, and get |
 | 19 | `test_drafts_list_validation` | a non-integer `limit` or `page`, a boolean `limit` or `page`, a non-boolean `desc`, and a `sort` outside {time, size} each refuse; no junk path emits argv; valid shapes pass |
@@ -395,7 +395,7 @@ with it (forced by its own exact-set pin).
   the runner (structured unknown-exit failures with the CLI's text in
   `raw`).
 - Out of scope (future increments, flag sets verified present):
-  `--attach`/`--attach-inline` on create and reply, `--html`, `--eml`,
+  `--attach`/`--attach-inline` on create and reply, `--eml`,
   `--from`, `--no-signature`, `--request-receipt`, `--no-quote`, the delivery
   flags (`--send-at`, `--expires`, EO passwords), conversation-level reply,
   `mail drafts update`, and a wrapper `drafts_delete` action.

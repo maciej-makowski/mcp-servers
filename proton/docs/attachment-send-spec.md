@@ -257,7 +257,7 @@ to tmp paths, so no test touches `/srv/mcp_files/send`.
 | 9 | `test_send_shape_error_on_bare_string_attach` | `attach: "<path>"` refuses (a stringified path must never become one argv element) |
 | 10 | `test_send_attach_timeout_seam` | attach-carrying send passes `timeout=300`; plain send passes no timeout (the 60 s default intact) |
 | 11 | `test_send_resolved_path_in_argv` | a symlink inside the root pointing deeper inside resolves; the argv carries the resolved target the CLI will actually read |
-| 12 | `test_send_forbidden_flags_sweep` | for calls supplying a bare `to` and no `cc`/`bcc`: no send argv carries `--cc`, `--bcc`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`, `--expires`, or any `--eo-password` flag |
+| 12 | `test_send_forbidden_flags_sweep` | for calls supplying a bare `to`, no `cc`/`bcc` and no format: no send argv carries `--cc`, `--bcc`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`, `--expires`, or any `--eo-password` flag |
 | 13 | `test_proton_mail_schema_send_attach_param` | enum unchanged; `attach` sits in `params` properties as an array of strings with the documented description; `confirm` remains a top-level argument of the gated tool |
 | 14 | `test_send_validation_order_pinning` | adjacent chain stages tripped together pin the order (cap monkeypatched small): containment beats existence; existence beats the cap; shape beats everything |
 
