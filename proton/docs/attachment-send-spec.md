@@ -25,8 +25,8 @@ past it as an empty body rather than a refusal).
 
 | Call | CLI verb argv (the runner prepends the global region) |
 |---|---|
-| `send`, no attachments | `mail messages send --to TO --subject SUBJECT --body -` |
-| `send` with attachments | `mail messages send --to TO --subject SUBJECT --body - --attach=<path1> --attach=<path2> ...` |
+| `send`, no attachments | `mail messages send --to TO... [--cc CC...] [--bcc BCC...] --subject SUBJECT --body -` |
+| `send` with attachments | `mail messages send --to TO... [--cc CC...] [--bcc BCC...] --subject SUBJECT --body - --attach=<path1> --attach=<path2> ...` |
 
 - `proton_mcp/tools.py`: rewritten send branch, the `ATTACH_SPOOL_ROOT` and
   `MAX_ATTACH_TOTAL_BYTES` constants, and the three attach helpers (§4).
@@ -168,11 +168,13 @@ key. A validation failure returns the validation error directly on
 
 - `send` stays in `GATED_ACTIONS`; the confirm gate, the dry-run argv check
   on the prepended prefix, and the preview-then-approve flow are unchanged.
-- The wrapper never emits: `--cc`, `--bcc`, `--attach-inline`, `--html`,
-  `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`,
-  `--expires`, or any EO password flag (an EO password would demand a prompt
-  the runner cannot answer; the CLI refuses cleanly rather than hanging, and
-  none of these flags is wired regardless). A send through this wrapper
+- With the recipient flags wired by the recipients-parity change (`--to`,
+  `--cc`, `--bcc`) and `--html` by the body-format change, the wrapper never
+  emits: `--attach-inline`, `--eml`, `--from`, `--no-signature`,
+  `--request-receipt`, `--send-at`, `--expires`, or any EO password flag (an EO
+  password would demand a prompt the runner cannot answer; the CLI refuses
+  cleanly rather than hanging, and none of these flags is wired regardless).
+  A send through this wrapper
   always delivers immediately, from the primary address, with the account's
   signature appended.
 - The dry-run preview still reads the attach files from disk: a stale spool
@@ -252,7 +254,7 @@ to tmp paths, so no test touches `/srv/mcp_files/send`.
 | 9 | `test_send_shape_error_on_bare_string_attach` | `attach: "<path>"` refuses (a stringified path must never become one argv element) |
 | 10 | `test_send_attach_timeout_seam` | attach-carrying send passes `timeout=300`; plain send passes no timeout (the 60 s default intact) |
 | 11 | `test_send_resolved_path_in_argv` | a symlink inside the root pointing deeper inside resolves; the argv carries the resolved target the CLI will actually read |
-| 12 | `test_send_forbidden_flags_sweep` | no send argv in any case carries `--cc`, `--bcc`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`, `--expires`, or any `--eo-password` flag |
+| 12 | `test_send_forbidden_flags_sweep` | for calls supplying a bare `to` and no `cc`/`bcc`: no send argv carries `--cc`, `--bcc`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`, `--expires`, or any `--eo-password` flag |
 | 13 | `test_proton_mail_schema_send_attach_param` | enum unchanged; `attach` sits in `params` properties as an array of strings with the documented description; `confirm` remains a top-level argument of the gated tool |
 | 14 | `test_send_validation_order_pinning` | adjacent chain stages tripped together pin the order (cap monkeypatched small): containment beats existence; existence beats the cap; shape beats everything |
 
@@ -287,6 +289,6 @@ to tmp paths, so no test touches `/srv/mcp_files/send`.
   empty-body-with-attachments send stays unwired (the wrapper requires a
   non-empty body; relaxing it later is a one-line change).
 - Out of scope (future increments, flag set verified present): inline images
-  (`--attach-inline` + `--html`), multiple recipients (`--cc`/`--bcc`), the
+  (`--attach-inline` + `--html`), the
   delivery flags (`--send-at`, `--expires`, EO passwords), `--from`,
   `--no-signature`, `--request-receipt`, `--eml`, and wrapper drafts actions.

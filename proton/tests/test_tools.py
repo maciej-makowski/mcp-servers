@@ -1542,10 +1542,12 @@ def _send_sweep_cases(spool: Path) -> list[dict]:
 
 
 def test_send_forbidden_flags_sweep(rec, spool):
-    """Test 12: no send argv in any case carries the flags send does not wire
-    (D7) or a bare `--attach` element (attach values ride the equals form).
-    ``--html`` is wired as of the body-format change, but only a caller that
-    asks for ``format: html`` gets it, and none of these cases does."""
+    """Test 12: for calls supplying a bare `to` and no `cc`/`bcc`, no send argv
+    carries `--cc` or `--bcc` (wired by the recipients-parity change, and absent
+    here because no case supplies them), any flag send does not wire (D7), or a
+    bare `--attach` element (attach values ride the equals form). ``--html`` is
+    wired as of the body-format change, but only a caller that asks for
+    ``format: html`` gets it, and none of these cases does."""
     rec["proc"] = proc_json(_sent_payload())
     forbidden = [
         "--cc", "--bcc", "--attach-inline", "--html", "--eml", "--from",
