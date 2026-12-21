@@ -4,8 +4,8 @@
 `proton-drafts` off `main`.
 **Source:** this increment implements `proton-drafts-design-final.md` (Rev 7,
 2026-11-13) from the agent's design tree (maciej-makowski/hermes-designs). It
-is the pass that `proton/docs/attachment-send-spec.md` deferred in its
-out-of-scope line as "wrapper drafts actions". This spec is self-contained:
+is the pass that `proton/docs/attachment-send-spec.md` originally left out of
+scope. This spec is self-contained:
 repo readers need neither the design doc nor its evidence dir; every mechanic
 is stated here, and every claim maps to a named test in `proton/tests/`.
 
@@ -112,13 +112,13 @@ claims here are checked against a checksum-verified v5.1.0 release binary's
 
 | Param | Type | Actions | Meaning |
 |---|---|---|---|
-| `id` | string, required | drafts_get, reply_draft, drafts_send | The draft or message reference, id-first (from `drafts_list` rows or a prior create). Reuses the existing key; its description widened to "Message, conversation or draft reference (get, attachment and drafts actions)". |
-| `to` | string or array of strings, optional | drafts_create, reply_draft, send | Recipient(s): one address as a string or a full To list as an array. Optional because a Cc-only message is legal; at least one recipient across `to`, `cc` and `bcc` is required on `drafts_create` and `send`. On `reply_draft` a non-empty list replaces the derived To; at most 100 addresses across the three lists. |
-| `cc` | array of strings, optional | drafts_create, reply_draft, send | Carbon copy. On `reply_draft` appended to the derived Cc; absent or an empty list adds nothing (no `--cc` flag on `drafts_create` and `send`). |
-| `bcc` | array of strings, optional | drafts_create, reply_draft, send | Blind carbon copy, same rules as `cc`. |
-| `subject` | string, required | drafts_create | Subject line; present but may be empty (the CLI does not require one). |
-| `body` | string | drafts_create, reply_draft | Inline body text, piped over stdin as `--body -`. For reply_draft this is the new text placed above the quoted original. Exactly one of `body` and `body_path` must be present. |
-| `body_path` | string | drafts_create, reply_draft | A spool path under `/srv/mcp_files/send` whose contents become the body: the wrapper reads the file and pipes it over stdin. Gated and capped exactly like the attach paths (§4). |
+| `id` | string, required | drafts_get, reply_draft, drafts_send, drafts_update | The draft or message reference, id-first (from `drafts_list` rows or a prior create). Reuses the existing key; its description widened to "Message, conversation or draft reference (get, attachment and drafts actions)". |
+| `to` | string or array of strings, optional | drafts_create, reply_draft, send, drafts_update | Recipient(s): one address as a string or a full To list as an array. Optional because a Cc-only message is legal; at least one recipient across `to`, `cc` and `bcc` is required on `drafts_create` and `send`. On `reply_draft` a non-empty list replaces the derived To; on `drafts_update` the list replaces the stored To (`[]` clears it); at most 100 addresses across the three lists. |
+| `cc` | array of strings, optional | drafts_create, reply_draft, send, drafts_update | Carbon copy. On `reply_draft` appended to the derived Cc; absent or an empty list adds nothing (no `--cc` flag on `drafts_create` and `send`); on `drafts_update` it replaces the stored Cc (`[]` clears it). |
+| `bcc` | array of strings, optional | drafts_create, reply_draft, send, drafts_update | Blind carbon copy, same rules as `cc`. |
+| `subject` | string, required | drafts_create, drafts_update | Subject line; present but may be empty on `drafts_create` (the CLI does not require one); optional on `drafts_update`, where an empty string is legal. |
+| `body` | string | drafts_create, reply_draft, drafts_update | Inline body text, piped over stdin as `--body -`. For reply_draft this is the new text placed above the quoted original; on `drafts_update` it replaces the stored body. On create/reply exactly one of `body` and `body_path` must be present; on update both are optional. |
+| `body_path` | string | drafts_create, reply_draft, drafts_update | A spool path under `/srv/mcp_files/send` whose contents become the body: the wrapper reads the file and pipes it over stdin. Gated and capped exactly like the attach paths (§4). |
 | `attach` | array of strings, optional | send, drafts_create, reply_draft, drafts_update | Spool paths to attach, forwarded as `--attach=<resolved path>` per file (on `send`/`drafts_create`/`reply_draft` after the format flags, on `reply_draft` before `--everyone` and the `--` ref separator; on `drafts_update` after the recipient flags and before `--detach`). Same shape, containment gate, regular-file check and 200 MiB per-call cap as `send` (the shared `_attach_paths` helper, PR C, reused by `drafts_update` in PR B); absent or `[]` emits no flag. `attach` is accepted on those four composing actions and refused on any other action before the CLI runs. |
 | `everyone` | boolean, optional | reply_draft | Reply-all: CC everyone who was on the parent minus your own address. Default off. |
 | `limit` | integer, optional | drafts_list | Passed to the CLI's `--limit` (default 25 when absent; 0 lists all). No wrapper rail: reads are not bulk actions. |
@@ -167,10 +167,13 @@ the action name. An absent key or `attach: []` is a plain call with no
 gives `drafts_create`, `reply_draft` and `drafts_update` the 300 s upload
 budget, matching `send` (`detach` alone does not widen it).
 
-The body chain (drafts_create, reply_draft and drafts_update, in order):
+The body chain, when `body` or `body_path` is present (drafts_create,
+reply_draft and drafts_update, in order):
 
 1. Exclusivity: exactly one of `body` and `body_path` is present. Neither,
-   or both, refuses.
+   or both, refuses. On `drafts_update` the chain runs only when one of the
+   two is present; an update that changes another field without either is
+   legal.
 2. Inline form: `body` is a non-empty string (an empty string refuses; this
    also closes the empty-stdin slip-past the send spec records).
 3. Spool form: `body_path` is a non-empty string; then the containment gate

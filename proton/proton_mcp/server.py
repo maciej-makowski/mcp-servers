@@ -1,4 +1,4 @@
-"""MCP stdio server exposing Proton Mail, Calendar and Drive as 3 tools.
+"""MCP stdio server exposing Proton Mail, Calendar, Drive and Photos as 4 tools.
 
 Built on the `mcp` SDK's low-level `Server` (v2 API — FastMCP was renamed to
 MCPServer and the v1 decorator API is gone; the low-level Server with

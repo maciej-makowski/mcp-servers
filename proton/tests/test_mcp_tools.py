@@ -60,7 +60,7 @@ def test_read_only_actions_have_no_confirm():
         gated = set(spec["gated"])
         assert enum == gated | set(spec["reads"])
         # The schema-level confirm property exists only on gated tools; for
-        # read-only tool surfaces there'd be none — all three tools here have
+        # read-only tool surfaces there'd be none — all four tools here have
         # gated actions, so assert the gating doc explains the flow instead.
         assert "confirm=false" in srv.TOOL_SPECS[name]["description"]
         assert "--dry-run" in srv.TOOL_SPECS[name]["description"]
@@ -324,6 +324,7 @@ def test_proton_mail_schema_send_attach_param():
     )
     spec = srv.TOOL_SPECS["proton_mail"]
     assert "`attach` list of spool send-dir paths" in spec["description"]
+    assert "send" in spec["gated"]
     schema = srv.INPUT_SCHEMAS["proton_mail"]
     assert schema["properties"]["confirm"]["default"] is False
     assert "confirm" in schema["properties"]  # top-level argument of the gated tool
