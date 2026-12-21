@@ -355,6 +355,100 @@ def _drafts_body_chain(action: str, params: dict) -> tuple[str | None, str | Non
 MAIL_FORMAT_ACTIONS = frozenset({"send", "drafts_create", "reply_draft"})
 FORMAT_VALUES = ("text", "html")
 
+# --- recipients parity (design §5 rule 5, §6) --------------------------------
+#
+# `to` takes a string (one recipient) or an array; `cc` and `bcc` are arrays.
+# The tool layer normalises all three to lists before building argv. An array
+# is the whole list; a string is a one-element list. An empty array is legal
+# and emits no flag on the composing actions (on a reply an empty Cc/Bcc adds
+# nothing to the derived lists). 100 entries at most across the three
+# combined.
+RECIPIENT_KEYS = (("to", "--to"), ("cc", "--cc"), ("bcc", "--bcc"))
+RECIPIENT_CAP = 100
+
+
+def _recipient_list_error(action: str, key: str, value) -> tuple[list[str] | None, str | None]:
+    """Validate and normalise one recipient parameter to a list of strings.
+
+    A bare string is one recipient (for `to` only; `cc` and `bcc` are arrays);
+    an array is the list. Every entry must be
+    a non-empty string (an empty entry parses to no recipient in the CLI and
+    would silently clear a list). Non-string, non-list values are refused,
+    never coerced.
+    """
+    if key == "to" and isinstance(value, str):
+        if not value:
+            return None, f"{action}: '{key}' must be a non-empty recipient address"
+        return [value], None
+    if not isinstance(value, list):
+        expected = (
+            "a string or a list of strings" if key == "to" else "a list of strings"
+        )
+        return None, (
+            f"{action}: '{key}' must be {expected}, got {type(value).__name__}"
+        )
+    bad = [v for v in value if not isinstance(v, str) or not v]
+    if bad:
+        return None, (
+            f"{action}: every '{key}' entry must be a non-empty string, got: "
+            + ", ".join(type(v).__name__ for v in bad[:3])
+        )
+    return list(value), None
+
+
+def _recipient_lists(action: str, params: dict) -> tuple[dict[str, list[str]] | None, str | None]:
+    """Normalise the recipient params present into lists of strings.
+
+    Returns ({key: [addresses]}, None) with absent keys omitted, or (None,
+    error). Enforces the combined cap of 100 entries across to/cc/bcc.
+    """
+    lists: dict[str, list[str]] = {}
+    for key, _flag in RECIPIENT_KEYS:
+        if key not in params:
+            continue
+        items, err = _recipient_list_error(action, key, params[key])
+        if err:
+            return None, err
+        lists[key] = items
+    total = sum(len(items) for items in lists.values())
+    if total > RECIPIENT_CAP:
+        return None, (
+            f"{action} accepts at most {RECIPIENT_CAP} recipients across "
+            f"'to', 'cc' and 'bcc', got {total}"
+        )
+    return lists, None
+
+
+def _recipient_flags(lists: dict[str, list[str]]) -> list[str]:
+    """The `--to`/`--cc`/`--bcc` flags for the normalised lists, in that fixed
+    order, one flag per address. An empty list emits no flag."""
+    flags: list[str] = []
+    for key, flag in RECIPIENT_KEYS:
+        for address in lists.get(key, []):
+            flags += [flag, address]
+    return flags
+
+
+# --- cross-action parameter scope (design §5 rule 10) ------------------------
+#
+# Per-parameter clauses with explicit allowed-action sets, never one blanket
+# allowlist: shipped multi-action keys (`body_path` on drafts_create and
+# reply_draft, `refs` on trash/move/label/unlabel/mark and the mailbox
+# actions, `format` scoped by _format_error against MAIL_FORMAT_ACTIONS) are
+# legitimate and must never be swept up by a generic "only these actions"
+# rule. PR A lands this hook beside the paging check; PR C adds the `attach`
+# clause and PR B adds `permanent`, `detach` and the drafts_delete filter
+# refusal.
+
+
+def _cross_action_param_error(action: str, params: dict) -> str | None:
+    """Refuse a parameter the target action cannot honour; None for now.
+
+    The clauses arrive with the actions that consume them: `attach` in PR C,
+    `permanent`/`detach`/`drafts_delete`'s `filter` refusal in PR B.
+    """
+    return None
+
 
 # --- folder management: mail folders/labels and drive folders (design §3) ----
 #
@@ -597,8 +691,16 @@ class MailTool(_BaseTool):
     FORMAT_ACTIONS = MAIL_FORMAT_ACTIONS
 
     def _param_scope_error(self, action: str, params: dict) -> str | None:
-        """Paging is an allowlist: an action that does not page refuses it."""
-        return _paging_scope_error(action, params)
+        """Refuse parameters the action cannot honour, before anything runs.
+
+        Paging is an allowlist: an action that does not page refuses it. The
+        cross-action check runs beside it (design §5 rule 10), not in place of
+        it.
+        """
+        err = _paging_scope_error(action, params)
+        if err:
+            return err
+        return _cross_action_param_error(action, params)
 
     def _format_error(self, action: str, params: dict) -> str | None:
         """Validate the optional body ``format`` before anything runs.
@@ -738,10 +840,17 @@ class MailTool(_BaseTool):
         if action == "drafts_create":
             # Mirrors the send branch's presence checks (D6), with the string
             # type check on subject the send branch lacks; a present empty
-            # subject passes to argv (the CLI does not require one).
-            to = params.get("to")
-            if not to:
-                return self._validation_error("drafts_create requires a non-empty 'to'")
+            # subject passes to argv (the CLI does not require one). At least
+            # one recipient across to/cc/bcc is required (design §5 rule 5):
+            # a Cc-only message is legal.
+            lists, err = _recipient_lists(action, params)
+            if err:
+                return self._validation_error(err)
+            if not any(lists.values()):
+                return self._validation_error(
+                    "drafts_create requires at least one recipient across "
+                    "'to', 'cc' and 'bcc'"
+                )
             subject = params.get("subject")
             if subject is None or not isinstance(subject, str):
                 return self._validation_error(
@@ -750,16 +859,17 @@ class MailTool(_BaseTool):
             stdin_text, err = _drafts_body_chain(action, params)
             if err:
                 return self._validation_error(err)
-            args = [
-                "mail", "drafts", "create",
-                "--to", str(to), "--subject", str(subject), "--body", "-",
-            ]
+            args = ["mail", "drafts", "create"]
+            args += _recipient_flags(lists)
+            args += ["--subject", str(subject), "--body", "-"]
             args += self._format_flags(action, params)
             return self._run(args, stdin_text=stdin_text)
         if action == "reply_draft":
             # Message-level reply saved as a draft: the id check first, then
-            # the everyone shape, then the body chain (D8's
-            # parameter-shape-first order, parity with drafts_create).
+            # the everyone shape, then the recipient shape, then the body
+            # chain (D8's parameter-shape-first order, parity with
+            # drafts_create). A reply derives its To/Cc/Bcc; supplied lists
+            # add to or replace them on the CLI side (design §3.4).
             err = _drafts_ref_error(action, params)
             if err:
                 return self._validation_error(err)
@@ -768,11 +878,15 @@ class MailTool(_BaseTool):
                     f"{action}: 'everyone' must be a boolean, "
                     f"got {type(params['everyone']).__name__}"
                 )
+            lists, err = _recipient_lists(action, params)
+            if err:
+                return self._validation_error(err)
             stdin_text, err = _drafts_body_chain(action, params)
             if err:
                 return self._validation_error(err)
             args = ["mail", "messages", "reply", "--draft", "--body", "-"]
             args += self._format_flags(action, params)
+            args += _recipient_flags(lists)
             if params.get("everyone"):
                 args.append("--everyone")
             # The ref comes last: flags first, then `--`, then positionals.
@@ -1113,9 +1227,19 @@ class MailTool(_BaseTool):
         if action in MAILBOX_ACTIONS:
             return self._mailbox_mutate(action, params, dry_run)
         if action == "send":
-            to, subject, body = params.get("to"), params.get("subject"), params.get("body")
-            if not to or subject is None:
-                return self._validation_error("send requires 'to' and 'subject'")
+            # At least one recipient across To, Cc and Bcc (design §5 rule 5,
+            # matching the CLI's Content.HasRecipients): a Cc-only message is
+            # legal, so `to` is no longer required on its own.
+            lists, err = _recipient_lists(action, params)
+            if err:
+                return self._validation_error(err)
+            if not any(lists.values()):
+                return self._validation_error(
+                    "send requires at least one recipient across 'to', 'cc' and 'bcc'"
+                )
+            subject, body = params.get("subject"), params.get("body")
+            if subject is None:
+                return self._validation_error("send requires 'subject'")
             if not isinstance(body, str) or not body:
                 return self._validation_error(
                     "send requires a non-empty 'body' (piped over stdin)"
@@ -1147,10 +1271,9 @@ class MailTool(_BaseTool):
                         f"{MAX_ATTACH_TOTAL_BYTES}-byte cap"
                     )
                 timeout = 300 if paths else None  # D6 (an empty list is a plain send)
-            args = [
-                "mail", "messages", "send",
-                "--to", str(to), "--subject", str(subject), "--body", "-",
-            ]
+            args = ["mail", "messages", "send"]
+            args += _recipient_flags(lists)
+            args += ["--subject", str(subject), "--body", "-"]
             args += self._format_flags(action, params)
             args += [f"--attach={p}" for p in paths]
             return self._run(args, dry_run=dry_run, stdin_text=body, timeout=timeout)

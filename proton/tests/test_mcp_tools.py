@@ -367,6 +367,29 @@ def test_proton_mail_schema_carries_drafts_actions_and_params():
         assert needle in spec["description"], needle
 
 
+# --- recipients parity: schema (design §3 PR A) --------------------------------
+
+
+def test_proton_mail_schema_recipients_params():
+    """PR A schema: `to` accepts a string or an array of strings via oneOf;
+    `cc` and `bcc` are arrays of strings; none is action-scoped to a single
+    action."""
+    props = srv.INPUT_SCHEMAS["proton_mail"]["properties"]["params"]["properties"]
+    to = props["to"]
+    assert to["oneOf"] == [
+        {"type": "string"},
+        {"type": "array", "items": {"type": "string"}},
+    ]
+    for action in ("send", "drafts_create", "reply_draft"):
+        assert action in to["description"], action
+    for key in ("cc", "bcc"):
+        schema = props[key]
+        assert schema["type"] == "array", key
+        assert schema["items"] == {"type": "string"}, key
+        for action in ("send", "drafts_create", "reply_draft"):
+            assert action in schema["description"], (key, action)
+
+
 def test_schema_string_updates_ridden():
     """Design test 21: the two shipped schema-string assertions that §4's
     widening touches are updated to the new strings in the same PR, and this
