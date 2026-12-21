@@ -388,8 +388,7 @@ with it (forced by its own exact-set pin).
 `test_drafts_create_attach_argv`, `test_reply_draft_attach_argv`,
 `test_composing_attach_validation_shared`, `test_attach_timeout_only_when_paths`,
 `test_empty_attach_list_is_plain` and `test_attach_scope_refused`. Their
-`drafts_update` and `detach` halves belong to PR B alongside those actions
-and land with it.
+`drafts_update` and `detach` halves landed with PR B alongside those actions.
 
 ## 11. Rollout and open items
 
@@ -411,9 +410,9 @@ and land with it.
   id) and, after explicit approval, `confirm=true` addressed to the
   owner's own mailbox (sent envelope; verify arrival with `get` on the
   returned id). Cleanup: trash the smoke mail (gated, recoverable) and,
-  for any leftover drafts, the operator runs `mail drafts delete <id>
-  --yes --output json --no-input` as the mcp user (Forever-class cleanup
-  needs `--yes`).
+  for any leftover drafts, the wrapper's gated `drafts_delete` with
+  `permanent: true` removes them (the operator CLI equivalent is `mail drafts
+  delete <id> --yes --output json --no-input` as the mcp user).
 - Known limits (accepted, disclosed): the cap bounds the accepted file
   size, not the joint wrapper+CLI memory peak (one body near 200 MiB risks
   an OOM kill inside MemoryMax=384M); the gate-to-open retarget window is

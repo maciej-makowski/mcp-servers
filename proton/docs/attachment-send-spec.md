@@ -145,9 +145,9 @@ hidden one (§9); the design deliberately adds no second per-file number.
   the two no-attachment forms, and the empty list keeps the runner's default
   timeout; the 300 s budget binds to `paths`, not to the branch. The same
   chain is extracted into `_attach_paths(action, params)` and shared with
-  `drafts_create` and `reply_draft` (PR C), so the shape, gate, regular-file,
-  cap and vanished refusals are identical across the three composing actions
-  and each carries the action prefix.
+  `drafts_create`, `reply_draft` (PR C) and `drafts_update` (PR B), so the
+  shape, gate, regular-file, cap and vanished refusals are identical across
+  the four composing actions and each carries the action prefix.
 - The body always rides stdin (`--body -`, the runner's `stdin_text`); attach
   values use the equals form (`--attach=<resolved absolute path>`), which
   binds each value at the token level instead of depending on pflag's
@@ -207,13 +207,14 @@ key. A validation failure returns the validation error directly on
   CLI's open is a residual the spool convention (agents write send/,
   containers read) keeps in the staging agent's own hands.
 
-## 7. Timeout seam (unchanged machinery, three composing callers)
+## 7. Timeout seam (unchanged machinery, four composing callers)
 
 `_BaseTool._run`'s optional `timeout` kwarg (shipped with the download
-actions) is reused: `send`, `drafts_create` and `reply_draft` pass
-`timeout=300` only when resolved attachment paths exist, and `timeout=None`
-otherwise, so the runner's 60 s default stays intact for plain sends, plain
-draft creates/replies and every existing caller. The 300 s upload budget is
+actions) is reused: `send`, `drafts_create`, `reply_draft` and
+`drafts_update` pass `timeout=300` only when resolved attachment paths
+exist, and `timeout=None` otherwise, so the runner's 60 s default stays
+intact for plain sends, draft creates/replies/updates and every existing
+caller; `detach` alone does not widen it. The 300 s upload budget is
 therefore no longer send-only.
 
 ## 8. Schema changes (`proton_mcp/server.py`) and README
@@ -310,4 +311,4 @@ to tmp paths, so no test touches `/srv/mcp_files/send`.
 - Out of scope (future increments, flag set verified present): inline images
   (`--attach-inline` + `--html`), the
   delivery flags (`--send-at`, `--expires`, EO passwords), `--from`,
-  `--no-signature`, `--request-receipt`, `--eml`, and wrapper drafts actions.
+  `--no-signature`, `--request-receipt`, and `--eml`.

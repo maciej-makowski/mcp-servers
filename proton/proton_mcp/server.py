@@ -182,9 +182,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "type": "string",
                 "description": (
                     "Subject line (send, drafts_create and drafts_update). "
-                    "Required on send; on drafts_create present and a string "
-                    "(it may be empty); on drafts_update optional, an empty "
-                    "string is legal (the envelope then omits name)."
+                    "Required and non-empty on send (the CLI refuses an empty "
+                    "subject); on drafts_create present as a string (it may be "
+                    "empty); on drafts_update optional, an empty string is "
+                    "legal (the envelope then omits name)."
                 ),
             },
             "body": {

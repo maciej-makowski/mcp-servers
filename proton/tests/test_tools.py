@@ -2594,19 +2594,15 @@ def test_attach_timeout_only_when_paths(rec, spool, monkeypatch):
             return proc_json(current["payload"])
 
         monkeypatch.setattr(subprocess, "run", responder)
-        cases = [([str(f)], 300), (None, None), ([], None)]
+        cases = [({"attach": [str(f)]}, 300), ({}, None), ({"attach": []}, None)]
         if action == "drafts_update":
-            cases.append((None, None))  # detach alone does not widen the budget
-        for attach, expected in cases:
-            params = dict(base)
-            if attach is not None:
-                params["attach"] = attach
-            elif action == "drafts_update" and expected is None:
-                params["detach"] = ["old.pdf"]
+            cases.append(({"detach": ["old.pdf"]}, None))  # detach alone does not widen
+        for extra, expected in cases:
+            params = dict(base, **extra)
             rec["timeout"] = None
             tools.MAIL_TOOL.dispatch(action, params, confirm=confirm)
-            assert seen[-1] == expected, (action, attach)
-            assert rec["timeout"] == (300 if expected == 300 else 60), (action, attach)
+            assert seen[-1] == expected, (action, extra)
+            assert rec["timeout"] == (300 if expected == 300 else 60), (action, extra)
 
 
 def test_empty_attach_list_is_plain(rec, spool, monkeypatch):
@@ -2993,6 +2989,32 @@ def test_drafts_update_attachments(rec, spool, tmp_path, monkeypatch):
         assert r["error"].startswith("drafts_update:"), r["error"]
         assert rec["argv"] == []
 
+    # Rule 8 shape guards on update: attach and detach are lists of non-empty
+    # strings; a bare string, number, empty entry or non-string refuses before
+    # any CLI call, with the action prefix and no argv (a string detach is
+    # never iterated character by character).
+    bad_shapes = {
+        "attach": ("path", 5, [""], [5]),
+        "detach": ("name", 5, [""], [5], [None]),
+    }
+    for key, values in bad_shapes.items():
+        for value in values:
+            rec["argv"] = []
+            r = tools.MAIL_TOOL.dispatch("drafts_update", {"id": "d1", key: value})
+            assert r["success"] is False, (key, value)
+            assert r["validation"] is True, (key, value)
+            assert r["error"].startswith("drafts_update:"), (key, value, r["error"])
+            if isinstance(value, list):
+                assert "items must be non-empty strings" in r["error"], (key, value, r["error"])
+            else:
+                expected = (
+                    "list of spool paths" if key == "attach"
+                    else "list of attachment names or ids"
+                )
+                assert expected in r["error"], (key, value, r["error"])
+            assert r["exit_code"] is None and r["auth_required"] is False, (key, value)
+            assert rec["argv"] == [], (key, value)
+
     # Detach is verbatim (names or ids, never path-gated) and repeated.
     monkeypatch.setattr(tools, "MAX_ATTACH_TOTAL_BYTES", 209_715_200)
     seen = _queued(
@@ -3008,6 +3030,23 @@ def test_drafts_update_attachments(rec, spool, tmp_path, monkeypatch):
         "--detach", "invoice.pdf", "--detach", "/not/a/path", "--detach", "att-id-9",
         "--", "d1",
     ]
+
+
+def test_drafts_update_attach_only(rec, spool, monkeypatch):
+    """Design test 12/rule 4: a non-empty attach alone is a mutable field and
+    gets the 300 s upload budget; listing read then update argv."""
+    f = _staged(spool, "only.bin")
+    seen = _queued(
+        monkeypatch, rec,
+        [proc_json(_drafts_rows_payload()), proc_json(_updated_payload())],
+    )
+    r = tools.MAIL_TOOL.dispatch("drafts_update", {"id": "d1", "attach": [str(f)]})
+    assert r["success"] is True, r
+    assert "list" in seen[0]["argv"], seen[0]["argv"]
+    assert tail_without_globals(seen[-1]["argv"]) == [
+        "mail", "drafts", "update", "--yes", f"--attach={f.resolve()}", "--", "d1",
+    ]
+    assert seen[-1]["timeout"] == 300
 
 
 def test_drafts_update_forbidden_flags_sweep(rec, spool, monkeypatch):
@@ -3153,6 +3192,7 @@ def test_drafts_delete_rows_both_paths(rec, monkeypatch):
     assert real["data"]["ids"] == ["d1", "d2"]
     assert real["data"]["drafts"] == expected_rows
     assert real["data"]["missing"] == []
+    assert real["applied"] is True
     assert "preview" not in real
 
 
@@ -3195,6 +3235,47 @@ def test_drafts_delete_refs_validation(rec, monkeypatch):
     assert r["applied"] is False
     assert r["data"]["count"] == 1
     assert r["data"]["missing"] == ["d2"]
+
+
+def test_drafts_delete_dedupe_and_bool_count(rec, monkeypatch):
+    """Design §7: repeated refs are deduped before applied/missing; a boolean
+    count is not a numeric count."""
+    payload = {"action": "trashed", "count": 0, "dry_run": False,
+               "kind": "message", "ids": []}
+    _queued(
+        monkeypatch, rec,
+        [proc_json(_drafts_rows_payload()), proc_json(payload)],
+    )
+    r = tools.MAIL_TOOL.dispatch(
+        "drafts_delete", {"refs": ["d1", "d1"]}, confirm=True
+    )
+    assert r["success"] is True, r
+    assert r["applied"] is False
+    assert r["data"]["missing"] == ["d1"]
+
+    # A CLI count matching the raw list length but not the deduped length must
+    # not read as applied.
+    dup_count = {"action": "trashed", "count": 2, "dry_run": False,
+                 "kind": "message", "ids": ["d1"]}
+    _queued(
+        monkeypatch, rec,
+        [proc_json(_drafts_rows_payload()), proc_json(dup_count)],
+    )
+    r = tools.MAIL_TOOL.dispatch(
+        "drafts_delete", {"refs": ["d1", "d1"]}, confirm=True
+    )
+    assert r["success"] is True, r
+    assert r["applied"] is False
+
+    bool_payload = {"action": "trashed", "count": True, "dry_run": False,
+                    "kind": "message", "ids": ["d1"]}
+    _queued(
+        monkeypatch, rec,
+        [proc_json(_drafts_rows_payload()), proc_json(bool_payload)],
+    )
+    r = tools.MAIL_TOOL.dispatch("drafts_delete", {"refs": ["d1"]}, confirm=True)
+    assert r["success"] is True, r
+    assert r["applied"] is False
 
 
 def test_drafts_delete_deny_path(rec, monkeypatch):
@@ -3253,7 +3334,7 @@ def test_drafts_delete_refusal_keeps_shipped_wording(rec, monkeypatch):
     assert "cannot be undone" not in r["next_step"]
 
 
-def test_cross_action_params_refused(rec):
+def test_cross_action_params_refused(rec, spool):
     """Test 22: permanent on trash and detach on send refuse; shipped paths
     still pass."""
     for action, params in (
@@ -3266,11 +3347,12 @@ def test_cross_action_params_refused(rec):
         assert r["success"] is False and r["validation"] is True, (action, params)
         assert rec["argv"] == [], action
 
+    body_file = _staged(spool, "body.txt")
     shipped = [
-        ("drafts_create", {"to": "x@y.z", "subject": "Hi", "body": "b",
-                           "body_path": "/srv/mcp_files/send/x"}),
-        ("reply_draft", {"id": "m1", "body": "t",
-                         "body_path": "/srv/mcp_files/send/x"}),
+        ("drafts_create", {"to": "x@y.z", "subject": "Hi",
+                           "body_path": str(body_file)}),
+        ("reply_draft", {"id": "m1",
+                         "body_path": str(body_file)}),
         ("trash", {"refs": ["m1"]}),
         ("move", {"refs": ["m1"], "into": "Archive"}),
         ("label", {"refs": ["m1"], "label": "Work"}),
@@ -3281,9 +3363,6 @@ def test_cross_action_params_refused(rec):
         ("reply_draft", {"id": "m1", "body": "t", "format": "html"}),
     ]
     for action, params in shipped:
-        # Only cross-action scope is under test here; use a file that exists.
-        if "body_path" in params:
-            continue
         r = tools.MAIL_TOOL.dispatch(action, params, confirm=True)
         assert r.get("validation") is not True, (action, params, r.get("error"))
 
