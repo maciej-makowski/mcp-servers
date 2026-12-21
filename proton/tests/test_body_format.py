@@ -156,7 +156,7 @@ def test_non_string_format_names_the_type(rec):
     assert "got int" in r["error"]
 
 
-def test_format_is_refused_on_an_action_outside_the_three(rec):
+def test_format_is_refused_on_an_action_outside_the_format_actions(rec):
     r = _call("list", {"format": "html"}, confirm=None)
     assert r["success"] is False
     assert "'format' does not apply to this action" in r["error"]
@@ -202,8 +202,8 @@ def test_schema_advertises_format_once_with_the_enum():
     assert fmt["enum"] == ["text", "html"]
     assert "default" not in fmt
     # The parameter cannot be scoped per action, so the description carries
-    # the scope; it must name all three actions.
-    for action in ("send", "drafts_create", "reply_draft"):
+    # the scope; it must name all four actions.
+    for action in ("send", "drafts_create", "reply_draft", "drafts_update"):
         assert action in fmt["description"]
 
 
@@ -219,7 +219,9 @@ def test_other_tools_do_not_opt_in():
     """Only the mail tool declares FORMAT_ACTIONS, so the other tools neither
     advertise the parameter nor refuse it: their params stay additionalProperties
     and an unknown key is their business, not this hook's."""
-    assert tools.MAIL_TOOL.FORMAT_ACTIONS == {"send", "drafts_create", "reply_draft"}
+    assert tools.MAIL_TOOL.FORMAT_ACTIONS == {
+        "send", "drafts_create", "reply_draft", "drafts_update",
+    }
     for other in (
         getattr(tools, n)
         for n in ("CALENDAR_TOOL", "DRIVE_TOOL", "PHOTOS_TOOL")

@@ -11,15 +11,19 @@ and every claim maps to a named test in `proton/tests/`.
 
 ## 1. What ships
 
-One gated action widened, nothing added to the action enum: `send` gains an
-optional `attach` parameter (a list of spool paths), so one call sends a body
-plus attachments. No separate draft action, no `send_with_attachments` action.
+In this increment one gated action is widened and nothing is added to the
+action enum: `send` gains an optional `attach` parameter (a list of spool
+paths), so one call sends a body plus attachments. No separate draft action,
+no `send_with_attachments` action in this increment; PR B later adds
+`drafts_update` and `drafts_delete` to the enum (see §8).
 
-**Attachment parity (PR C):** `attach` is no longer send-only. The same
-shared validation helper and `--attach=<resolved path>` forwarding now serve
-`drafts_create` and `reply_draft` too (see §3, §4 and §7 below), and a
-non-empty attach list gives all three composing actions the 300 s upload
-budget. `attach` on any other action is refused by the tool layer.
+**Attachment parity (PR C, extended by PR B):** `attach` is no longer
+send-only. The same shared validation helper and `--attach=<resolved path>`
+forwarding now serve `drafts_create` and `reply_draft` too (see §3, §4 and §7
+below), and PR B extends the same helper and forwarding to `drafts_update`
+(design: drafts edit/delete). A non-empty attach list gives all four composing
+actions the 300 s upload budget. `attach` on any other action is refused by
+the tool layer.
 
 Plus the change that makes the branch usable at all: the shipped send argv
 carried no `--body` flag, and the CLI reads stdin only when the `--body` value
@@ -37,15 +41,18 @@ past it as an empty body rather than a refusal).
 At least one of `--to`, `--cc` and `--bcc` is required on a send; each is repeatable.
 
 - `proton_mcp/tools.py`: rewritten send branch, the `ATTACH_SPOOL_ROOT` and
-  `MAX_ATTACH_TOTAL_BYTES` constants, and the three attach helpers (§4).
+  `MAX_ATTACH_TOTAL_BYTES` constants, and the shared attach helpers
+  (`_attach_shape_error`, `_attach_gate`, `_attach_files_error`,
+  `_attach_paths`; §4).
 - `proton_mcp/server.py`: the `proton_mail` schema gains the `attach` param,
   the `body` description gains "required", the tool description gains one
   sentence on the attach contract (§8).
 - `proton/README.md`: the confirm-gating flow's send example gains `attach`,
   and the action-table paragraph gains one sentence on the attach contract.
 
-Registered tool count stays 4; the action enum is unchanged (`send` stays in
-`gated`).
+Registered tool count stays 4; in this increment the action enum is
+unchanged (`send` stays in `gated`); PR B later adds `drafts_update` to
+`reads` and `drafts_delete` to `gated` (see §8).
 
 ## 2. CLI contract (pinned: proton-cli v5.1.0, the deployed binary)
 
@@ -87,7 +94,7 @@ v5.1.0 → upstream main, the compose path is byte-identical (no drift to fold).
 
 | Param | Type | Actions | Meaning |
 |---|---|---|---|
-| `attach` | array of strings, optional | send, drafts_create, reply_draft | Spool paths to attach. Every path must resolve under `/srv/mcp_files/send` and exist as a regular file; the total size across one call is capped at 209,715,200 bytes (200 MiB). The attachment is named after the staged file's basename; the MIME type follows the extension. Absent or an explicit empty list adds no attachments, for a plain send, draft create or reply. Any present non-list value (a stringified path, a boolean, a number) is a shape refusal, never treated as no attachments. |
+| `attach` | array of strings, optional | send, drafts_create, reply_draft, drafts_update | Spool paths to attach. Every path must resolve under `/srv/mcp_files/send` and exist as a regular file; the total size across one call is capped at 209,715,200 bytes (200 MiB). The attachment is named after the staged file's basename; the MIME type follows the extension. Absent or an explicit empty list adds no attachments, for a plain send, draft create, reply or update. Any present non-list value (a stringified path, a boolean, a number) is a shape refusal, never treated as no attachments. |
 | `body` | string, required | send | Existing key; the description gains "required". Validated non-empty at the wrapper (§1). |
 
 `subject` keeps its existing shape and validation; `to` was widened by the recipients-parity change to a string or an array of strings, and `cc`/`bcc` are arrays; at least one of `to`, `cc` and `bcc` is required (the send branch validates recipients first; section 4).
@@ -143,17 +150,18 @@ hidden one (§9); the design deliberately adds no second per-file number.
   the two no-attachment forms, and the empty list keeps the runner's default
   timeout; the 300 s budget binds to `paths`, not to the branch. The same
   chain is extracted into `_attach_paths(action, params)` and shared with
-  `drafts_create` and `reply_draft` (PR C), so the shape, gate, regular-file,
-  cap and vanished refusals are identical across the three composing actions
-  and each carries the action prefix.
+  `drafts_create`, `reply_draft` (PR C) and `drafts_update` (PR B), so the
+  shape, gate, regular-file, cap and vanished refusals are identical across
+  the four composing actions and each carries the action prefix.
 - The body always rides stdin (`--body -`, the runner's `stdin_text`); attach
   values use the equals form (`--attach=<resolved absolute path>`), which
   binds each value at the token level instead of depending on pflag's
   next-token consumption. `send` takes no positionals, so no `--` separator.
 - An attach-carrying send runs with `timeout=300` through the existing `_run`
   seam (the download actions' budget); a plain send keeps the runner's 60 s
-  default. `drafts_create` and `reply_draft` follow the same rule: 300 s only
-  when the resolved attach path list is non-empty, otherwise the default.
+  default. `drafts_create`, `reply_draft` and `drafts_update` follow the same
+  rule: 300 s only when the resolved attach path list is non-empty, otherwise
+  the default (`detach` alone does not widen it).
 
 ## 5. Envelope contract
 
@@ -205,13 +213,14 @@ key. A validation failure returns the validation error directly on
   CLI's open is a residual the spool convention (agents write send/,
   containers read) keeps in the staging agent's own hands.
 
-## 7. Timeout seam (unchanged machinery, three composing callers)
+## 7. Timeout seam (unchanged machinery, four composing callers)
 
 `_BaseTool._run`'s optional `timeout` kwarg (shipped with the download
-actions) is reused: `send`, `drafts_create` and `reply_draft` pass
-`timeout=300` only when resolved attachment paths exist, and `timeout=None`
-otherwise, so the runner's 60 s default stays intact for plain sends, plain
-draft creates/replies and every existing caller. The 300 s upload budget is
+actions) is reused: `send`, `drafts_create`, `reply_draft` and
+`drafts_update` pass `timeout=300` only when resolved attachment paths
+exist, and `timeout=None` otherwise, so the runner's 60 s default stays
+intact for plain sends, draft creates/replies/updates and every existing
+caller; `detach` alone does not widen it. The 300 s upload budget is
 therefore no longer send-only.
 
 ## 8. Schema changes (`proton_mcp/server.py`) and README
@@ -219,18 +228,20 @@ therefore no longer send-only.
 `TOOL_SPECS["proton_mail"]`:
 
 - `extra_params` gains `attach` (array of strings, description per §3); the
-  `body` description gains "required"; no action enum change (`send` stays in
-  `gated`).
-- The tool description names `send`, `drafts_create` and `reply_draft` for
-  the optional `attach` list of spool send-dir paths (staged 0644), total
+  `body` description gains "required"; PR C's increment made no action enum
+  change (`send` stays in `gated`), and PR B later adds `drafts_update` to
+  `reads` and `drafts_delete` to `gated`.
+- The tool description names `send`, `drafts_create`, `reply_draft` and
+  `drafts_update` for the optional `attach` list of spool send-dir paths (staged 0644), total
   attachment bytes capped at 200 MiB, paths outside `/srv/mcp_files/send`
   refused.
 
 `proton/README.md`: the confirm-gating flow's send example gains
 `"attach": ["/srv/mcp_files/send/report.pdf"]`, and the action-table
 paragraph gains one sentence on the attach contract (gate, cap, staging).
-The action table's `proton_mail` row is unchanged, because the action set is
-unchanged. A gateway restart refreshes the schema; in-session toolsets keep
+The action table's `proton_mail` row was unchanged in PR C's increment (PR B
+later adds `drafts_update` to the reads column and `drafts_delete` to the
+gated column). A gateway restart refreshes the schema; in-session toolsets keep
 their start-time snapshot, so first real calls come from a fresh session.
 
 ## 9. Error mapping
@@ -272,7 +283,7 @@ to tmp paths, so no test touches `/srv/mcp_files/send`.
 | 10 | `test_send_attach_timeout_seam` | attach-carrying send passes `timeout=300`; plain send passes no timeout (the 60 s default intact) |
 | 11 | `test_send_resolved_path_in_argv` | a symlink inside the root pointing deeper inside resolves; the argv carries the resolved target the CLI will actually read |
 | 12 | `test_send_forbidden_flags_sweep` | for calls supplying a bare `to`, no `cc`/`bcc` and no format: no send argv carries `--cc`, `--bcc`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`, `--expires`, or any `--eo-password` flag |
-| 13 | `test_proton_mail_schema_send_attach_param` | enum unchanged; `attach` sits in `params` properties as an array of strings with the documented description; `confirm` remains a top-level argument of the gated tool |
+| 13 | `test_proton_mail_schema_send_attach_param` | enum carries the full current action set (grown with each increment); `send` stays in `gated`; `attach` sits in `params` properties as an array of strings with the documented description; `confirm` remains a top-level argument of the gated tool |
 | 14 | `test_send_validation_order_pinning` | adjacent chain stages tripped together pin the order (cap monkeypatched small): containment beats existence; existence beats the cap; shape beats everything |
 
 ## 11. Rollout and open items
@@ -308,4 +319,4 @@ to tmp paths, so no test touches `/srv/mcp_files/send`.
 - Out of scope (future increments, flag set verified present): inline images
   (`--attach-inline` + `--html`), the
   delivery flags (`--send-at`, `--expires`, EO passwords), `--from`,
-  `--no-signature`, `--request-receipt`, `--eml`, and wrapper drafts actions.
+  `--no-signature`, `--request-receipt`, and `--eml`.
