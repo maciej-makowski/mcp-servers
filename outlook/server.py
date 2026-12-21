@@ -17,7 +17,7 @@ import os
 
 from mcp.server.fastmcp import FastMCP
 
-from outlook_mcp import audit, calendar, graph, idle_refresh, mail, onedrive, tasks, checklist as todo_checklist
+from outlook_mcp import audit, calendar, graph, idle_refresh, mail, onedrive, tasks, checklist as todo_checklist, task_lists
 
 DEFAULT_HTTP_PORT = 8012
 _S = "outlook"
@@ -100,6 +100,13 @@ def calendar_delete_event(calendar_id: str, event_id: str) -> str:
 def tasks_list_lists() -> str:
     """List To-Do task lists. Read-only."""
     return json.dumps(tasks.list_task_lists())
+
+
+@mcp.tool()
+@audit.log_call(_S, "tasks_list_create")
+def tasks_list_create(display_name: str) -> str:
+    """Create a new To-Do task list. WRITE operation."""
+    return json.dumps(task_lists.create_task_list(display_name))
 
 
 @mcp.tool()
