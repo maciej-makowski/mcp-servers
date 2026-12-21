@@ -416,9 +416,10 @@ with it (forced by its own exact-set pin).
   afterwards to refresh the schema; no quadlet edits (the spool mount and
   MemoryMax are already in place).
 - **Open before merge:** the pre-merge contract audit: run `--help` for the
-  five verbs on the deployed v5.1.0 binary (as the mcp user, no login
-  needed) and diff each flag set against §1's table; any drift reopens the
-  argv shapes. A `proton version` check settles which binary the deployed
+  seven wired verbs of §2 on the deployed v5.1.0 binary (as the mcp user, no
+  login needed) and diff each flag set against §1's table (the
+  update/delete flag sets also against the edit/delete design §3); any drift
+  reopens the argv shapes. A `proton version` check settles which binary the deployed
   container mounts.
 - **Open after deploy:** the smoke ladder, MCP-only from a fresh session,
   Drafts starting at 0: `drafts_list` (empty envelope); `drafts_create`

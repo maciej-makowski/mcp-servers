@@ -11,9 +11,11 @@ and every claim maps to a named test in `proton/tests/`.
 
 ## 1. What ships
 
-One gated action widened, nothing added to the action enum: `send` gains an
-optional `attach` parameter (a list of spool paths), so one call sends a body
-plus attachments. No separate draft action, no `send_with_attachments` action.
+In this increment one gated action is widened and nothing is added to the
+action enum: `send` gains an optional `attach` parameter (a list of spool
+paths), so one call sends a body plus attachments. No separate draft action,
+no `send_with_attachments` action in this increment; PR B later adds
+`drafts_update` and `drafts_delete` to the enum (see §8).
 
 **Attachment parity (PR C, extended by PR B):** `attach` is no longer
 send-only. The same shared validation helper and `--attach=<resolved path>`
@@ -39,7 +41,9 @@ past it as an empty body rather than a refusal).
 At least one of `--to`, `--cc` and `--bcc` is required on a send; each is repeatable.
 
 - `proton_mcp/tools.py`: rewritten send branch, the `ATTACH_SPOOL_ROOT` and
-  `MAX_ATTACH_TOTAL_BYTES` constants, and the three attach helpers (§4).
+  `MAX_ATTACH_TOTAL_BYTES` constants, and the shared attach helpers
+  (`_attach_shape_error`, `_attach_gate`, `_attach_files_error`,
+  `_attach_paths`; §4).
 - `proton_mcp/server.py`: the `proton_mail` schema gains the `attach` param,
   the `body` description gains "required", the tool description gains one
   sentence on the attach contract (§8).
@@ -279,7 +283,7 @@ to tmp paths, so no test touches `/srv/mcp_files/send`.
 | 10 | `test_send_attach_timeout_seam` | attach-carrying send passes `timeout=300`; plain send passes no timeout (the 60 s default intact) |
 | 11 | `test_send_resolved_path_in_argv` | a symlink inside the root pointing deeper inside resolves; the argv carries the resolved target the CLI will actually read |
 | 12 | `test_send_forbidden_flags_sweep` | for calls supplying a bare `to`, no `cc`/`bcc` and no format: no send argv carries `--cc`, `--bcc`, `--attach-inline`, `--html`, `--eml`, `--from`, `--no-signature`, `--request-receipt`, `--send-at`, `--expires`, or any `--eo-password` flag |
-| 13 | `test_proton_mail_schema_send_attach_param` | enum unchanged; `attach` sits in `params` properties as an array of strings with the documented description; `confirm` remains a top-level argument of the gated tool |
+| 13 | `test_proton_mail_schema_send_attach_param` | enum carries the full current action set (grown with each increment); `send` stays in `gated`; `attach` sits in `params` properties as an array of strings with the documented description; `confirm` remains a top-level argument of the gated tool |
 | 14 | `test_send_validation_order_pinning` | adjacent chain stages tripped together pin the order (cap monkeypatched small): containment beats existence; existence beats the cap; shape beats everything |
 
 ## 11. Rollout and open items
